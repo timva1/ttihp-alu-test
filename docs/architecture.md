@@ -690,7 +690,7 @@ Base `0x8000_0000`, decode on `req_addr[7:0]`:
 | `0x18` | `I2C_DATA` | R | bits[7:0] byte received by the last READ command |
 | `0x1C` | `I2C_DIV` | R/W | bits[15:0] SCL half-period divisor |
 | `0x20` | `SPI_DIV` | R/W | bits[7:0] SPI clock divisor, reset `SPI_CLK_DIV_RST` (Section 5.2) |
-| `0x24` | `SYS_ID` | R | Constant: 8-bit version (bits[31:24]), bits[23:16] reserved (read 0), 16-bit config fingerprint (bits[15:0]: `CORE_ARCH`, `ENABLE_SUBWORD`, `MEM_CONFIG`, `PREFETCH_DEPTH`, `LSQ_DEPTH`, `LSQ_FORWARD`, and cache config including `DCACHE_WRITE_POLICY` encoded) — lets software and tests identify the build |
+| `0x24` | `SYS_ID` | R | Constant build identifier. bits[31:24] = 8-bit version; bits[23:0] = **lossless** config fingerprint: [0] `CORE_ARCH` (0=MULTICYCLE,1=PIPELINED), [1] `ENABLE_SUBWORD`, [2] `MEM_CONFIG` (0=RAM_ONLY,1=FLASH_RAM), [3] `LSQ_FORWARD`, [4] `DCACHE_WRITE_POLICY` (0=WRITETHROUGH,1=WRITEALLOCATE), [5] `CACHE_WAYS` (0=1,1=2), [6] `CACHE_BLOCK` (0=4B,1=8B), [8:7] `PREFETCH_DEPTH` (0/2/4/8→0..3), [10:9] `LSQ_DEPTH` (0/2/4/8→0..3), [13:11] `ICACHE_SIZE` (0/32/64/128/256→0..4), [16:14] `DCACHE_SIZE` (same→0..4), [23:17] reserved (read 0) — lets software and tests identify the build. Fingerprint spills into what were the reserved bits [23:16] so every parameter is represented at full resolution (full bit map in `docs/microarchitecture/periph_regs.md`) |
 
 ### 6.1 UART (`uart.v`, new)
 
