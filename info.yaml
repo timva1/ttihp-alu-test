@@ -20,6 +20,7 @@ project:
     - "alu.v"
     - "core/decoder.v"
     - "mem/spi_phy.v"
+    - "mem/spi_mem_ctrl.v"
     - "periph/uart_rx.v"
     - "periph/uart_tx.v"
     - "periph/uart.v"
