@@ -5,17 +5,17 @@ import cocotb
 from cocotb.triggers import Timer
 
 # ALU op codes — match the case statement in src/alu.v.
-# Note: 4'b0000 uses | (OR) and 4'b0001 uses & (AND).
-ALU_OP_OR   = 0x0  # 4'b0000: a | b
-ALU_OP_AND  = 0x1  # 4'b0001: a & b
-ALU_OP_XOR  = 0x2  # 4'b0010: a ^ b
-ALU_OP_ADD  = 0x4  # 4'b0100: a + b  (wraps mod 2^32)
-ALU_OP_SUB  = 0x5  # 4'b0101: a - b  (wraps mod 2^32)
-ALU_OP_SLL  = 0x8  # 4'b1000: a << b[4:0]
-ALU_OP_SRL  = 0xA  # 4'b1010: a >> b[4:0]  (logical, zero-fill)
-ALU_OP_SRA  = 0xB  # 4'b1011: a >>> b[4:0] (arithmetic, sign-fill)
-ALU_OP_SLTU = 0xC  # 4'b1100: (unsigned) a < b ? 1 : 0
-ALU_OP_SLT  = 0xD  # 4'b1101: (signed)   a < b ? 1 : 0
+# Encoding is {mod, funct3} per docs/architecture.md §4.1 (mod = funct7[5] for SUB/SRA).
+ALU_OP_ADD  = 0x0  # 4'b0000: a + b  (wraps mod 2^32)
+ALU_OP_SUB  = 0x8  # 4'b1000: a - b  (wraps mod 2^32)
+ALU_OP_SLL  = 0x1  # 4'b0001: a << b[4:0]
+ALU_OP_SLT  = 0x2  # 4'b0010: (signed)   a < b ? 1 : 0
+ALU_OP_SLTU = 0x3  # 4'b0011: (unsigned) a < b ? 1 : 0
+ALU_OP_XOR  = 0x4  # 4'b0100: a ^ b
+ALU_OP_SRL  = 0x5  # 4'b0101: a >> b[4:0]  (logical, zero-fill)
+ALU_OP_SRA  = 0xD  # 4'b1101: a >>> b[4:0] (arithmetic, sign-fill)
+ALU_OP_OR   = 0x6  # 4'b0110: a | b
+ALU_OP_AND  = 0x7  # 4'b0111: a & b
 
 MASK32 = 0xFFFF_FFFF
 

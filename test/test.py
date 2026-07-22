@@ -5,16 +5,17 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
-ALU_OP_AND = 0x0
-ALU_OP_OR = 0x1
-ALU_OP_XOR = 0x2
-ALU_OP_ADD = 0x4
-ALU_OP_SUB = 0x5
-ALU_OP_SLL = 0x8
-ALU_OP_SRL = 0xA
-ALU_OP_SRA = 0xB
-ALU_OP_SLTU = 0xC
-ALU_OP_SLT = 0xD
+# {mod, funct3} encoding, matching src/alu.v (docs/architecture.md §4.1).
+ALU_OP_ADD = 0x0
+ALU_OP_SUB = 0x8
+ALU_OP_SLL = 0x1
+ALU_OP_SLT = 0x2
+ALU_OP_SLTU = 0x3
+ALU_OP_XOR = 0x4
+ALU_OP_SRL = 0x5
+ALU_OP_SRA = 0xD
+ALU_OP_OR = 0x6
+ALU_OP_AND = 0x7
 
 def calc_alu_input_a(ui_in):
     ui_in_bottom = ui_in & 0x0F

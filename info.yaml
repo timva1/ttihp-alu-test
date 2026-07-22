@@ -22,6 +22,7 @@ project:
     - "core/prefetch.v"
     - "core/lsu.v"
     - "core/lsq.v"
+    - "core/cpu_core.v"
     - "bus/bus_arbiter.v"
     - "cache/cache_mem.v"
     - "cache/icache.v"
