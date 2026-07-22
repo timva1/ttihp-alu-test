@@ -21,6 +21,7 @@ project:
     - "core/decoder.v"
     - "core/prefetch.v"
     - "core/lsu.v"
+    - "core/lsq.v"
     - "bus/bus_arbiter.v"
     - "mem/spi_phy.v"
     - "mem/spi_mem_ctrl.v"
