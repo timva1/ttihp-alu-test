@@ -32,7 +32,9 @@ module periph_regs #(
     parameter [1:0] PREFETCH_DEPTH_ENC  = 2'd1,  // 0/2/4/8 -> 0..3
     parameter [1:0] LSQ_DEPTH_ENC       = 2'd1,  // 0/2/4/8 -> 0..3
     parameter [2:0] ICACHE_SIZE_ENC     = 3'd0,  // 0/32/64/128/256 -> 0..4
-    parameter [2:0] DCACHE_SIZE_ENC     = 3'd0   // 0/32/64/128/256 -> 0..4
+    parameter [2:0] DCACHE_SIZE_ENC     = 3'd0,  // 0/32/64/128/256 -> 0..4
+    parameter [2:0] ICACHE_MEM_TECH_ENC = 3'd0,  // 0=FLIPFLOP,1=IHP_SRAM,2=ALTERA (Section 5.4)
+    parameter [2:0] DCACHE_MEM_TECH_ENC = 3'd0   // same encoding, independent
 ) (
     input  wire        clk,
     input  wire        rst_n,            // async active-low
@@ -98,7 +100,9 @@ module periph_regs #(
 
     // ---- SYS_ID constant (lossless fingerprint, see microarch doc) ----------
     wire [23:0] fingerprint = {
-        7'b0,                   // [23:17] reserved (read 0)
+        1'b0,                   // [23]    reserved (read 0)
+        DCACHE_MEM_TECH_ENC,    // [22:20]
+        ICACHE_MEM_TECH_ENC,    // [19:17]
         DCACHE_SIZE_ENC,        // [16:14]
         ICACHE_SIZE_ENC,        // [13:11]
         LSQ_DEPTH_ENC,          // [10:9]

@@ -183,6 +183,8 @@ instantiate multiple configurations.
 | `DCACHE_WRITE_POLICY` | `"WRITETHROUGH"` \| `"WRITEALLOCATE"` | `"WRITETHROUGH"` | D$ store-miss policy (Section 5.4): `"WRITETHROUGH"` = store misses bypass the cache (no allocate); `"WRITEALLOCATE"` = a store miss fills the line first, then updates it. Every store writes through to memory in both variants (never write-back) |
 | `CACHE_WAYS` | 1 \| 2 | 1 | Associativity of *both* caches (1 = direct-mapped, 2 = 2-way + 1 LRU bit) |
 | `CACHE_BLOCK` | 4 \| 8 (bytes) | 4 | Line size of *both* caches (1 or 2 words) |
+| `ICACHE_MEM_TECH` | 0 \| 1 \| 2 | 0 | I$ storage technology (Section 5.4): 0 = `FLIPFLOP` (generic flops), 1 = `IHP_SRAM`, 2 = `ALTERA` FPGA block RAM. Only `FLIPFLOP` is implemented in v1; encoded into `SYS_ID` (Section 6). List may grow |
+| `DCACHE_MEM_TECH` | 0 \| 1 \| 2 | 0 | D$ storage technology, same encoding as `ICACHE_MEM_TECH` and independent of it |
 
 Interactions worth noting:
 
@@ -619,12 +621,13 @@ FIFO and I$ briefly hold the same words on a cold run. A stream-buffer-beside-
 cache organization would avoid that redundancy but couple the prefetcher to the
 cache and break the clean `SIZE = 0` bypass — not worth it at these sizes.
 
-- **Geometry**: `sets = SIZE / (CACHE_WAYS · CACHE_BLOCK)`. Index =
-  `addr[log2(sets·BLOCK)-1 : log2(BLOCK)]`, tag = the bits above, where
-  `addr` is the **post-decode physical address** (Section 5.1 — in `RAM_ONLY`
-  the region bits are already dropped, so aliases share lines). Example:
-  256 B, 2-way, 8 B block → 16 lines, 8 sets, 3 index bits, 1 LRU bit/set.
-  Direct-mapped (`CACHE_WAYS = 1`) carries no replacement state.
+- **Geometry**: `sets = SIZE / (CACHE_WAYS · CACHE_BLOCK)` (SIZE = total data
+  bytes). Index = `addr[log2(sets·BLOCK)-1 : log2(BLOCK)]`, tag = the bits above,
+  where `addr` is the **post-decode physical address** (Section 5.1 — in
+  `RAM_ONLY` the region bits are already dropped, so aliases share lines).
+  Example: 256 B, 2-way, 8 B block → 32 lines, 16 sets, 4 index bits, 1 LRU
+  bit/set (32 lines × 8 B = 256 B). Direct-mapped (`CACHE_WAYS = 1`) carries no
+  replacement state.
 - **Fill**: a miss allocates a line and reads `CACHE_BLOCK` bytes with a single
   SPI (burst) access through the arbiter, then satisfies the access. Block 8 B
   = one 2-word burst; block 4 B = one word. Fills are **atomic**: the arbiter
@@ -668,6 +671,18 @@ cache and break the clean `SIZE = 0` bypass — not worth it at these sizes.
   and I$+D$ at 256 B each roughly *doubles* the whole design's flop count. That
   is why both default to `0` and why enabling them is what pushes the design
   toward the upper end of the 5–10 tile budget (Section 7).
+- **Storage technology** (`ICACHE_MEM_TECH` / `DCACHE_MEM_TECH`, Section 3):
+  each cache's tag/valid/data arrays live behind a generic storage submodule
+  (`cache_mem.v`, shared by both caches) selected per cache and independently:
+  `0 = FLIPFLOP` (generic flip-flops, the ASIC-neutral default and the only tech
+  realized in v1), `1 = IHP_SRAM` (TinyTapeout IHP sg13g2 SRAM macro), `2 =
+  ALTERA` (Altera/Intel FPGA block RAM). The list may grow. Selecting an
+  unimplemented tech halts elaboration (`$fatal`) rather than silently
+  substituting flops; the SRAM/block-RAM techs also imply synchronous reads and
+  so need an extra cache lookup stage (future work). Both tech selectors are
+  captured losslessly in `SYS_ID` (Section 6) so software/tests can read back the
+  hardened storage choice. Only the valid bits require the reset-driven mass
+  clear below; tags/data are don't-care while invalid.
 - Reset/idle: all valid bits cleared on reset; caches come up empty and cold.
 
 ## 6. Peripherals
@@ -690,7 +705,7 @@ Base `0x8000_0000`, decode on `req_addr[7:0]`:
 | `0x18` | `I2C_DATA` | R | bits[7:0] byte received by the last READ command |
 | `0x1C` | `I2C_DIV` | R/W | bits[15:0] SCL half-period divisor |
 | `0x20` | `SPI_DIV` | R/W | bits[7:0] SPI clock divisor, reset `SPI_CLK_DIV_RST` (Section 5.2) |
-| `0x24` | `SYS_ID` | R | Constant build identifier. bits[31:24] = 8-bit version; bits[23:0] = **lossless** config fingerprint: [0] `CORE_ARCH` (0=MULTICYCLE,1=PIPELINED), [1] `ENABLE_SUBWORD`, [2] `MEM_CONFIG` (0=RAM_ONLY,1=FLASH_RAM), [3] `LSQ_FORWARD`, [4] `DCACHE_WRITE_POLICY` (0=WRITETHROUGH,1=WRITEALLOCATE), [5] `CACHE_WAYS` (0=1,1=2), [6] `CACHE_BLOCK` (0=4B,1=8B), [8:7] `PREFETCH_DEPTH` (0/2/4/8→0..3), [10:9] `LSQ_DEPTH` (0/2/4/8→0..3), [13:11] `ICACHE_SIZE` (0/32/64/128/256→0..4), [16:14] `DCACHE_SIZE` (same→0..4), [23:17] reserved (read 0) — lets software and tests identify the build. Fingerprint spills into what were the reserved bits [23:16] so every parameter is represented at full resolution (full bit map in `docs/microarchitecture/periph_regs.md`) |
+| `0x24` | `SYS_ID` | R | Constant build identifier. bits[31:24] = 8-bit version; bits[23:0] = **lossless** config fingerprint: [0] `CORE_ARCH` (0=MULTICYCLE,1=PIPELINED), [1] `ENABLE_SUBWORD`, [2] `MEM_CONFIG` (0=RAM_ONLY,1=FLASH_RAM), [3] `LSQ_FORWARD`, [4] `DCACHE_WRITE_POLICY` (0=WRITETHROUGH,1=WRITEALLOCATE), [5] `CACHE_WAYS` (0=1,1=2), [6] `CACHE_BLOCK` (0=4B,1=8B), [8:7] `PREFETCH_DEPTH` (0/2/4/8→0..3), [10:9] `LSQ_DEPTH` (0/2/4/8→0..3), [13:11] `ICACHE_SIZE` (0/32/64/128/256→0..4), [16:14] `DCACHE_SIZE` (same→0..4), [19:17] `ICACHE_MEM_TECH` (0..7, Section 5.4), [22:20] `DCACHE_MEM_TECH` (0..7), [23] reserved (read 0) — lets software and tests identify the build, including the hardened cache storage technology. Fingerprint spills into what were the reserved bits [23:17] so every parameter is represented at full resolution (full bit map in `docs/microarchitecture/periph_regs.md`) |
 
 ### 6.1 UART (`uart.v`, new)
 

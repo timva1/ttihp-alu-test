@@ -23,6 +23,8 @@ project:
     - "core/lsu.v"
     - "core/lsq.v"
     - "bus/bus_arbiter.v"
+    - "cache/cache_mem.v"
+    - "cache/icache.v"
     - "mem/spi_phy.v"
     - "mem/spi_mem_ctrl.v"
     - "periph/uart_rx.v"

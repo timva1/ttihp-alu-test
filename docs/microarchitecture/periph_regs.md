@@ -47,7 +47,9 @@ module periph_regs #(
     parameter [1:0]  PREFETCH_DEPTH_ENC  = 2'd1,  // 0/2/4/8 -> 0..3
     parameter [1:0]  LSQ_DEPTH_ENC       = 2'd1,  // 0/2/4/8 -> 0..3
     parameter [2:0]  ICACHE_SIZE_ENC     = 3'd0,  // 0/32/64/128/256 -> 0..4
-    parameter [2:0]  DCACHE_SIZE_ENC     = 3'd0   // 0/32/64/128/256 -> 0..4
+    parameter [2:0]  DCACHE_SIZE_ENC     = 3'd0,  // 0/32/64/128/256 -> 0..4
+    parameter [2:0]  ICACHE_MEM_TECH_ENC = 3'd0,  // 0=FLIPFLOP,1=IHP_SRAM,2=ALTERA
+    parameter [2:0]  DCACHE_MEM_TECH_ENC = 3'd0   // same encoding
 ) (
     input  wire        clk,
     input  wire        rst_n,            // async active-low
@@ -109,7 +111,9 @@ module holds no copy of it.
 
 ```
 [31:24] SYS_VERSION
-[23:17] reserved (read 0)          <- fingerprint spills into these former-reserved bits
+[   23] reserved (read 0)
+[22:20] DCACHE_MEM_TECH_ENC (0..7; 0=FLIPFLOP,1=IHP_SRAM,2=ALTERA, §5.4)
+[19:17] ICACHE_MEM_TECH_ENC (0..7; same encoding)
 [16:14] DCACHE_SIZE_ENC   (0/32/64/128/256 -> 0..4)
 [13:11] ICACHE_SIZE_ENC   (0/32/64/128/256 -> 0..4)
 [10: 9] LSQ_DEPTH_ENC     (0/2/4/8 -> 0..3)
