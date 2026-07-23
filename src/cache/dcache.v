@@ -324,8 +324,12 @@ module dcache #(
         // Upstream/downstream combinational outputs.
         // ---------------------------------------------------------------------
         assign req_ready = (state == S_IDLE);
+        // A store's "write complete" pulse must coincide with the writethrough
+        // actually finishing (downstream d_rsp_valid), not merely with S_STORE_RSP
+        // being entered — otherwise the LSQ drains (and `halted` asserts) while
+        // the last SPI write is still in flight (§2.2, §5.1 one-cycle pulse).
         assign rsp_valid = (state == S_HIT) || (state == S_MISS_RESP) ||
-                           (state == S_STORE_RSP);
+                           ((state == S_STORE_RSP) && d_rsp_valid);
         assign rsp_rdata = (state == S_HIT) ? hit_word : miss_word_c;
 
         // Fill address = line base + this beat's word offset.

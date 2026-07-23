@@ -54,7 +54,11 @@ module cpu_core #(
     input  wire        lsq_empty,       // = lsq.drained (§2.2 halt gate)
 
     // ---- Status ----
-    output wire        halted           // HALTED and LSQ drained (§2.2 pin)
+    output wire        halted,          // HALTED and LSQ drained (§2.2 pin)
+
+    // ---- Debug taps (§7): pure observability, no effect on core behavior ----
+    output wire        retire,          // 1-cycle pulse per instruction reaching WB
+    output wire        fetch_stall      // core waiting on an empty prefetch FIFO
 );
 
     generate
@@ -336,6 +340,11 @@ module cpu_core #(
     assign halt           = (state == S_HALT);
     assign halted         = (state == S_HALT) && lsq_empty;
 
+    // Debug taps (§7): retire pulses once per completed instruction (WB is a
+    // single unconditional cycle -> S_FETCH); fetch_stall marks a starved fetch.
+    assign retire         = (state == S_WB);
+    assign fetch_stall    = (state == S_FETCH) && !instr_valid;
+
     end else begin : g_unimplemented
         // CORE_ARCH == "PIPELINED" (§4.3) is a later build; not implemented here.
         // Tie outputs off so an accidental instantiation elaborates cleanly.
@@ -349,6 +358,8 @@ module cpu_core #(
         assign enq_addr       = 32'b0;
         assign enq_wdata      = 32'b0;
         assign halted         = 1'b0;
+        assign retire         = 1'b0;
+        assign fetch_stall    = 1'b0;
     end
     endgenerate
 

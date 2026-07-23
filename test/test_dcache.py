@@ -733,3 +733,67 @@ async def test_fuzz(dut):
             else:
                 await check_store(dc, addr, size, random.getrandbits(32))
     await finish(dut)
+
+
+@cocotb.test()
+async def test_store_rsp_valid_timing(dut):
+    """Scenario 17: a store's upstream `rsp_valid` must pulse only when the
+    writethrough actually completes downstream (`d_rsp_valid`), never merely when
+    S_STORE_RSP is entered — §5.1 "one-cycle pulse; write complete". A slow
+    downstream (large rsp_lat) makes S_STORE_RSP span many cycles; if `rsp_valid`
+    were held across that state the LSQ would drain (and `halted` assert) while
+    the SPI write is still in flight (the §2.2 violation caught in soc_top). Uses
+    wt_ so a store *miss* posts a single writethrough with no fill to muddy the
+    downstream trace."""
+    RSP_LAT = 6
+    dc = await setup(dut, "wt_", rsp_lat=RSP_LAT)
+    err = None
+    try:
+        # Issue a cold store (miss -> writethrough, no allocate/fill under
+        # WRITETHROUGH). Drive the upstream by hand so the autonomous dslave still
+        # supplies realistic downstream timing.
+        await FallingEdge(dc.clk)
+        dc.drive_req(valid=1, addr=0x40, we=1, size=SZ_W, wdata=0xDEAD_BEEF)
+        for _ in range(50):
+            await Timer(1, "ns")
+            if dc.req_ready:
+                break
+            await FallingEdge(dc.clk)
+        else:
+            raise AssertionError("store never accepted")
+        await RisingEdge(dc.clk)                 # accept
+        await FallingEdge(dc.clk)
+        dc.drive_req(valid=0)
+
+        # Watch S_STORE_RSP: rsp_valid must stay low every cycle the writethrough
+        # is still outstanding, then rise on the completion cycle (d_rsp_valid).
+        rsp_before_complete = 0
+        completed = False
+        for _ in range(60):
+            await FallingEdge(dc.clk)
+            await Timer(1, "ns")
+            drv = V(dc.s("d_rsp_valid"))
+            rv = dc.rsp_valid
+            if drv:                              # writethrough completes this cycle
+                assert rv == 1, "rsp_valid not asserted on writethrough completion"
+                completed = True
+                break
+            if rv:
+                rsp_before_complete += 1
+        assert completed, "writethrough never completed"
+        assert rsp_before_complete == 0, (
+            f"rsp_valid asserted {rsp_before_complete} cycle(s) before the "
+            "writethrough completed — store reported done before the SPI write "
+            "finished (§2.2 drain would fire early)")
+
+        # One-cycle pulse: rsp_valid drops after the completion cycle.
+        await RisingEdge(dc.clk)
+        await FallingEdge(dc.clk)
+        await Timer(1, "ns")
+        assert dc.rsp_valid == 0, "rsp_valid held past completion (not a 1-cycle pulse)"
+        assert dc.mem.read(0x40) == 0xDEAD_BEEF, "writethrough did not reach memory"
+    except AssertionError as e:
+        err = e
+    await finish(dut)
+    if err:
+        raise err

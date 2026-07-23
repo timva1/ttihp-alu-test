@@ -21,14 +21,17 @@ module periph_regs #(
     parameter [7:0] SPI_CLK_DIV_RST = 8'd4,
     // SYS_ID version field (bits[31:24])
     parameter [7:0] SYS_VERSION     = 8'd1,
-    // fingerprint sources (plumbed pre-encoded from soc_top; -> SYS_ID[23:0])
-    parameter       CORE_ARCH_PIPE      = 1'b0,  // 0=MULTICYCLE, 1=PIPELINED
-    parameter       ENABLE_SUBWORD      = 1'b1,
-    parameter       MEM_CONFIG_FLASHRAM = 1'b1,  // 0=RAM_ONLY, 1=FLASH_RAM
-    parameter       LSQ_FORWARD         = 1'b1,
-    parameter       DCACHE_WRITEALLOC   = 1'b0,  // 0=WRITETHROUGH, 1=WRITEALLOCATE
-    parameter       CACHE_2WAY          = 1'b0,  // 0=1-way, 1=2-way
-    parameter       CACHE_BLOCK8        = 1'b0,  // 0=4B, 1=8B
+    // fingerprint sources (plumbed pre-encoded from soc_top; -> SYS_ID[23:0]).
+    // Explicit [0:0] ranges are load-bearing: without them a parameter overridden
+    // with a wider value (e.g. soc_top's `integer` params) inflates to that width
+    // and corrupts the fingerprint concatenation below.
+    parameter [0:0] CORE_ARCH_PIPE      = 1'b0,  // 0=MULTICYCLE, 1=PIPELINED
+    parameter [0:0] ENABLE_SUBWORD      = 1'b1,
+    parameter [0:0] MEM_CONFIG_FLASHRAM = 1'b1,  // 0=RAM_ONLY, 1=FLASH_RAM
+    parameter [0:0] LSQ_FORWARD         = 1'b1,
+    parameter [0:0] DCACHE_WRITEALLOC   = 1'b0,  // 0=WRITETHROUGH, 1=WRITEALLOCATE
+    parameter [0:0] CACHE_2WAY          = 1'b0,  // 0=1-way, 1=2-way
+    parameter [0:0] CACHE_BLOCK8        = 1'b0,  // 0=4B, 1=8B
     parameter [1:0] PREFETCH_DEPTH_ENC  = 2'd1,  // 0/2/4/8 -> 0..3
     parameter [1:0] LSQ_DEPTH_ENC       = 2'd1,  // 0/2/4/8 -> 0..3
     parameter [2:0] ICACHE_SIZE_ENC     = 3'd0,  // 0/32/64/128/256 -> 0..4

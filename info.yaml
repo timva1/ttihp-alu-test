@@ -34,6 +34,7 @@ project:
     - "periph/uart.v"
     - "periph/i2c_master.v"
     - "periph/periph_regs.v"
+    - "soc_top.v"
     - "project.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
