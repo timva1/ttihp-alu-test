@@ -1,12 +1,17 @@
-# `cpu_core.v` — multi-cycle control + datapath
+# `cpu_core.v` — control + datapath (MULTICYCLE and PIPELINED)
 
 Refinement of `docs/architecture.md` §2.2 (HALTED), §4.1 (shared blocks),
-§4.2 (`CORE_ARCH = "MULTICYCLE"`), and the §4.4/§4.5 prefetch/LSQ interfaces.
-This document is the implementation contract for the module.
+§4.2 (`CORE_ARCH = "MULTICYCLE"`), §4.3 (`CORE_ARCH = "PIPELINED"`), and the
+§4.4/§4.5 prefetch/LSQ interfaces. This document is the implementation contract
+for the module.
 
-Scope of this build: **`CORE_ARCH = "MULTICYCLE"` only**. The `"PIPELINED"`
-variant (§4.3) is a later `cpu_core` build; the parameter exists and its
-generate branch elaborates empty for now.
+Both control variants are implemented in one file, selected by the `CORE_ARCH`
+`generate`: the `g_multicycle` branch (§4.2, sections below through "Key
+decisions") and the `g_pipelined` branch (§4.3, the "PIPELINED variant" section
+near the end). They share the same ports and the same four submodule instances
+(`decoder`, `alu`, `register_file`, `lsu`) — only the control that sequences
+them differs. The next few sections describe the **MULTICYCLE** variant; the
+**PIPELINED variant** section is the contract for `g_pipelined`.
 
 ## Role
 
@@ -27,7 +32,7 @@ forces the unit bench to re-assemble the core before it can test the FSM.
 
 | Param | Default | Effect |
 |---|---|---|
-| `CORE_ARCH` | `"MULTICYCLE"` | Control implementation. Only `"MULTICYCLE"` is implemented in this build; `"PIPELINED"` elaborates empty. |
+| `CORE_ARCH` | `"MULTICYCLE"` | Control implementation: `"MULTICYCLE"` (§4.2, FSM) or `"PIPELINED"` (§4.3, 4-stage). Both implemented; selected by `generate`. |
 | `RV32E` | 1 | Passed to `decoder`: `x16`–`x31` references halt as illegal. |
 | `ENABLE_SUBWORD` | 1 | Passed to `decoder` and `lsu`: byte/half loads/stores (0 → those opcodes halt illegal). |
 | `MEM_CONFIG` | `"FLASH_RAM"` | Passed to `lsu`: code region read-only (store → region fault). |
@@ -188,6 +193,147 @@ optimization; the explicit stage is chosen here for FSM clarity.
   *Rejected:* reading rf combinationally in EXECUTE (folds decode+regread+ALU
   into one long cycle).
 - **`OPT_GOAL` not plumbed** here (see Parameters).
+
+---
+
+# PIPELINED variant (`CORE_ARCH = "PIPELINED"`, §4.3)
+
+Contract for the `g_pipelined` generate branch. Same ports, same four submodule
+instances as the multicycle branch; only the control differs. §4.3 sketches
+three stages — the implementation uses **four** (`IF / ID / EX / WB`) so the two
+heavy combinational paths (regfile read, ALU) sit in separate stages; the
+architecture doc §4.3 carries a note recording this. The chief novelty over the
+multicycle core is a single register-forwarding path (below).
+
+## Stages & pipeline registers
+
+```
+ IF            ID                    EX                          WB
+ pop FIFO  →   decode + regread  →   ALU + branch + mem-issue  → regfile write
+     └IF/ID┘        └──ID/EX──┘             └──EX/WB──┘
+```
+
+| Register | Holds | Notes |
+|---|---|---|
+| **IF/ID** | `valid_id`, `ir_id[31:0]`, `pc_id[31:0]` | raw fetched word + its PC |
+| **ID/EX** | `valid_ex`, `pc_ex`, `rs1_val`, `rs2_val`, `rs1_addr`, `rs2_addr` (forward compare), `imm`, and the decoded control bundle (`alu_op`, `alu_a_sel`, `alu_b_sel`, `result_sel`, `rd_addr`, `rd_wen`, `mem_read/write/size/unsigned`, `is_branch`, `branch_cond`, `is_jal`, `is_jalr`, `decode_halt`) | the "wide" register — decode is spent in ID, EX only consumes it |
+| **EX/WB** | `valid_wb`, `wb_rd_addr`, `wb_rd_wen` (x0-guarded), `wb_data[31:0]` | drives the rf write port in WB |
+
+Submodule placement: **decoder** in ID (off `ir_id`); **register_file** reads in
+ID, writes in WB; **alu** + **lsu** in EX.
+
+## Forwarding — the one path the ID/EX split adds
+
+Regread is now a stage ahead of the ALU, so a distance-1 producer has not
+written yet when its consumer reads in ID. Coverage:
+
+| Producer→consumer distance | Covered by |
+|---|---|
+| **1** (producer in WB while consumer in EX) | explicit forward `EX/WB.wb_data → EX operand` (**new**) |
+| **2** (producer in WB while consumer in ID) | rf write-through bypass (`rf.v:57`) — free |
+| **3+** | already committed to `regs` — free |
+
+One forward source only (the single EX/WB entry — always the youngest producer),
+so no priority encoder:
+
+```
+ex_rs1 = (ex_wb.wb_rd_wen && id_ex.rs1_addr == ex_wb.wb_rd_addr) ? ex_wb.wb_data : id_ex.rs1_val
+ex_rs2 = (ex_wb.wb_rd_wen && id_ex.rs2_addr == ex_wb.wb_rd_addr) ? ex_wb.wb_data : id_ex.rs2_val
+```
+
+Addresses compared masked to the rf's `USE_E_EXT` width (x16–31 halt, so
+aliasing is moot). `ex_rs1`/`ex_rs2` feed the ALU, branch compare, JALR target,
+and store `wdata`, so the two muxes cover every consumer. **No forward mux in
+ID** — its possibly-stale read is corrected one stage later at EX, which keeps
+ID's path short and preserves the balance. **Load-use** needs no dedicated
+interlock: a load holds EX until `load_resp_valid` (its inherent data-wait),
+registers `load_result` into EX/WB, and the consumer — by then in EX — gets it
+through the same distance-1 forward.
+
+**Forward capture across an EX stall.** The distance-1 forward is only live the
+one cycle its producer sits in WB. A mem instruction can outlive that window by
+stalling in EX (queue-full store, or a load waiting on data / older-store
+drain), after which `ex_rs1`/`ex_rs2` would revert to the stale ID-read
+`rs1_val`/`rs2_val` and post/issue the wrong operand. So **while a mem
+instruction stalls, EX captures its resolved operands back into the ID/EX
+register each stall cycle** (`rs1_val <= ex_rs1; rs2_val <= ex_rs2`): the first
+stall cycle latches the still-live forwarded value, and every later cycle is
+idempotent. The capture is overwritten by the next instruction's ID reads the
+cycle the stall ends. Without it a forwarded store datum/address (or a forwarded
+load base) is lost mid-stall.
+
+## EX datapath
+
+- `alu_a = alu_a_sel ? pc_ex : ex_rs1`, `alu_b = alu_b_sel ? imm : ex_rs2`,
+  `op = alu_op` (no EXECUTE2 mux — the multicycle "no second adder" trick is
+  dropped for single-cycle EX).
+- Control-transfer target/link with dedicated adders: branch target =
+  `pc_ex + imm` (a **dedicated adder** — the ALU is busy comparing); jal target
+  = `alu_out` (decoder routes `pc+imm` through the ALU); jalr target =
+  `alu_out & ~1`; link = `pc_ex + 4`.
+- Branch decision reuses the multicycle formula:
+  `taken = branch_cond[2] ? (branch_cond[0] ^ alu_out[0]) : (branch_cond[0] ^ alu_zero)`.
+- `wb_data` mux by `result_sel`: RES_ALU→`alu_out`, RES_MEM→`load_result`
+  (LSU-extended), RES_PC4→`pc_ex + 4`, RES_IMM→`imm`.
+
+## Control: stall, flush, halt
+
+```
+mem_wait      = is_mem && ((mem_write && !mem_accept) || (mem_read && !load_valid))
+ex_halt_cause = valid_ex && (decode_halt || (is_mem && mem_fault) || ctrl_target_fault)
+ex_stall      = valid_ex && !ex_halt_cause && mem_wait
+shift         = !ex_stall && !halted_state              // ID→EX, IF→ID, pop
+ex_produce_wb = valid_ex && !ex_stall && !ex_halt_cause // a real instr retires to WB
+flush         = shift && valid_ex && ctrl_taken && !ex_halt_cause
+```
+
+- **`ex_stall`** freezes IF/ID and ID/EX (hold, no pop) and sends a bubble to
+  EX/WB — standard stall propagation up the whole front end.
+- **All halt causes detected in EX** (carrying `decode_halt` from ID) for uniform
+  precise ordering: on `ex_halt_cause` the older instruction in WB retires, the
+  faulting one produces **no** WB (never writes rd; a faulting mem never posts —
+  the LSU gates `enq`, and `mem_en` is gated by `!decode_halt`), ID/IF are
+  squashed, and `halted_state` latches (exit only via reset).
+- **Flush squashes BOTH ID and IF** (two younger wrong-path slots) → **2-cycle
+  branch penalty** + refetch latency; not-taken branches fall through free.
+
+Outputs: `instr_ready = shift && !flush && !ex_halt_cause && instr_valid`;
+`redirect_valid = flush`, `redirect_pc = ctrl_target`; `halt = halted_state`;
+`halted = halted_state && lsq_empty`; `retire = valid_wb`;
+`fetch_stall = shift && !flush && !ex_halt_cause && !instr_valid`; the rf write
+port is driven by the EX/WB register with `rd_wen = valid_wb && wb_rd_wen`.
+
+## Timing / CPI
+
+| Case | Cycles (steady state) |
+|---|---|
+| ALU / LUI / AUIPC, forwarded dependent chains, store | 1 (CPI≈1) |
+| taken branch / JAL / JALR | 1 + 2 bubbles + refetch |
+| load (SPI miss) | 1 + SPI wait |
+
+## Halt causes (identical set to MULTICYCLE, all detected in EX)
+
+illegal / unimplemented (incl. `x16`–`x31`, subword when disabled) and
+`ECALL`/`EBREAK` (carried as `decode_halt` from ID); control-transfer target
+fault (`target[1]` misaligned or `target[31]` peripheral/reserved); misaligned
+load/store and data-region violation (LSU flags; access never posts).
+
+## Key decisions & rejected alternatives (pipelined)
+
+- **Split regread (ID) from ALU (EX)** for a balanced critical path. *Rejected:*
+  the fat single-EX three-stage core (caps f_max — the whole point of the speed
+  variant).
+- **Single distance-1 `EX/WB → EX` forward, no ID-stage forward**, leaning on the
+  rf bypass for distance-2. *Rejected:* a full forwarding network / an ID-stage
+  forward (extra logic that would re-lengthen ID).
+- **2-cycle taken-branch penalty accepted** (static fall-through, no predictor).
+  *Rejected:* branch prediction / a delay slot (out of scope for v1).
+- **All halt causes funnel through EX** (carry `decode_halt` from ID).
+  *Rejected:* halting illegal/ecall/ebreak early in ID (splits precise-halt
+  ordering across two stages).
+- **`x0` write-enable guard** (`wb_rd_wen = rd_wen && rd_addr != 0`) so the rf
+  bypass/forward never propagate a bogus `x0` write. *Rejected:* relying on rf's
+  internal write-mask alone (it masks the write but not the bypass read).
 
 ## Related
 

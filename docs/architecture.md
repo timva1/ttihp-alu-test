@@ -297,6 +297,15 @@ Three stages, one instruction per stage:
 - Purpose: shorter critical path (decode+execute split from fetch alignment)
   → higher f_max, and it overlaps fetch with execute so the prefetch FIFO
   actually stays ahead. Only worth pairing with `PREFETCH_DEPTH >= 4`.
+- **Implementation note:** the built core realizes this as **four** stages —
+  `IF / ID / EX / WB`, splitting decode+regread (ID) from ALU+branch+mem-issue
+  (EX) so the two heavy combinational paths sit in separate stages (a balance
+  the three-stage sketch above did not have). Splitting regread out of EX
+  reintroduces the distance-1 RAW hazard the write-through bypass alone no
+  longer covers, so EX adds a single `EX/WB → EX` operand forward; distance-2
+  is still absorbed free by the bypass. Taken control transfers cost a 2-cycle
+  bubble (two younger slots squashed). Full contract in
+  `docs/microarchitecture/cpu_core.md`.
 
 ### 4.4 Prefetch unit (`prefetch.v`, new)
 

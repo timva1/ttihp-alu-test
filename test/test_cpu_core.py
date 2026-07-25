@@ -116,7 +116,15 @@ class Bus:
         return getattr(self.dut, f"{self.pfx}{name}")
 
     def reg(self, i):
-        return int(getattr(self.dut, self.inst).g_multicycle.u_rf.regs[i].value)
+        # Peek the internal rf. The generate label differs by CORE_ARCH
+        # (g_multicycle vs g_pipelined), so try both — lets the pipelined suite
+        # (test_cpu_core_pipeline.py) reuse this Bus and the carried-over tests.
+        core = getattr(self.dut, self.inst)
+        try:
+            g = core.g_multicycle
+        except Exception:
+            g = core.g_pipelined
+        return int(g.u_rf.regs[i].value)
 
 
 class PrefetchModel:
@@ -171,8 +179,8 @@ class LsqModel:
         self.fifo = []
         self.sdt = 0
         self.stall = stall
-        self.load_active = False
-        self.load_done = False
+        self.load_active = False   # a load is "outstanding" (mirrors lsq.v)
+        self.load_fired = False    # a response fired last update -> clear next
         self.ldt = 0
         self.load_addr = 0
         self.load_size = 0
@@ -216,26 +224,32 @@ class LsqModel:
                 a, sz, d = self.fifo.pop(0)
                 self._write(a, sz, d)
                 self.sdt = self.store_latency if self.fifo else 0
-        # load handling: wait for older stores to drain, then respond after latency
+        # load handling: mirror lsq.v's one-cycle-cleared `outstanding` flag
+        # (lsq.v:232,280-285) so back-to-back loads — continuous enq_valid, as
+        # the pipeline issues them, with no gap to re-arm on — each get a fresh
+        # response. A load waits for older stores to drain first (fifo empty).
         lrv, lrd = 0, 0
-        if s["enq_valid"] and not s["enq_we"]:
-            if not self.fifo:
-                if not self.load_active:
-                    self.load_active = True
-                    self.ldt = self.load_latency
-                    self.load_addr = s["enq_addr"]
-                    self.load_size = s["enq_size"]
-                elif self.ldt > 0:
-                    self.ldt -= 1
-                if self.load_active and self.ldt == 0 and not self.load_done:
-                    lrv = 1
-                    lrd = self._read(self.load_addr, self.load_size)
-                    self.load_done = True
-                    self.load_responses += 1
-        else:
+        # Delayed clear: a response fired last update, so the load's `outstanding`
+        # ends now (like `outstanding <= 0` on d_rsp_valid). The core still
+        # presents the just-answered load this one extra cycle (the model samples
+        # enq_* a cycle late), so `just_cleared` also suppresses re-issuing it.
+        just_cleared = self.load_fired
+        if self.load_fired:
             self.load_active = False
-            self.load_done = False
-            self.ldt = 0
+            self.load_fired = False
+        if s["enq_valid"] and not s["enq_we"] and not self.fifo and not just_cleared:
+            if not self.load_active:
+                self.load_active = True          # a new load goes outstanding
+                self.ldt = self.load_latency
+                self.load_addr = s["enq_addr"]
+                self.load_size = s["enq_size"]
+            elif self.ldt > 0:
+                self.ldt -= 1
+            if self.load_active and self.ldt == 0:
+                lrv = 1
+                lrd = self._read(self.load_addr, self.load_size)
+                self.load_responses += 1
+                self.load_fired = True           # one-cycle pulse; cleared next update
         # enq_ready for next cycle (stall models a full queue). Hold enq_ready
         # low for the whole stall window — including idle cycles before the
         # store arrives — and count it down only while a store is presented.
