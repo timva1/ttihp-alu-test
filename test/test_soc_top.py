@@ -40,9 +40,23 @@ from rv32soc import (
     branch, jal, jalr, auipc, ecall, ebreak, illegal,
     BEQ, BNE, BLT, BGE, BLTU, BGEU,
     expected_sys_id, read_data_word, wait_halt, idle_and_reset, launch,
+    CMD_READ, CMD_WRITE, _cs_for,
 )
 
 MASK32 = 0xFFFF_FFFF
+
+# ---------------------------------------------------------------------------
+# Build groups for the config-parametrized factories (keys in rv32soc.DUTS).
+#   SWEEP   — the pf/lsq depth × caches-off/on × core-arch matrix.
+#   CACHED  — the caches-on builds (256 B / 2-way / 8 B / WRITEALLOCATE).
+#   WORD_CFGS    — every build runs the word-only feature tests (sweep + the
+#                  orthogonal RAM_ONLY `r` and subword-disabled `s` builds).
+#   SUBWORD_CFGS — word + subword-capable builds (everything except `s`).
+# ---------------------------------------------------------------------------
+SWEEP = ("m0", "m0c", "a", "c", "m4", "m4c", "pl4", "pl4c", "pl8", "p")
+CACHED = ("m0c", "c", "m4c", "pl4c", "p")
+WORD_CFGS = SWEEP + ("r", "s")
+SUBWORD_CFGS = SWEEP + ("r",)
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +112,7 @@ def _make_sysid(dsel):
         assert got == exp, f"SYS_ID {got:#010x} != expected {exp:#010x}"
 
 
-for _k in ("a", "r", "c", "s", "p"):
+for _k in WORD_CFGS:
     _make_sysid(_k)
 
 
@@ -136,7 +150,7 @@ def _make_alu(dsel):
         assert rd(0x10) == (100 & 30), f"and {rd(0x10)}"
 
 
-for _k in ("a", "r", "c", "p"):
+for _k in WORD_CFGS:
     _make_alu(_k)
 
 
@@ -163,7 +177,7 @@ def _make_loadstore(dsel):
         assert rd(0x24) == 0x123, f"loaded-back {rd(0x24):#x}"
 
 
-for _k in ("a", "r", "c", "p"):
+for _k in WORD_CFGS:
     _make_loadstore(_k)
 
 
@@ -192,7 +206,7 @@ def _make_subword(dsel):
         assert rd(0x38) == 0xFFFF_FFFF, f"lb  {rd(0x38):#x}"
 
 
-for _k in ("a", "r", "c", "p"):
+for _k in SUBWORD_CFGS:
     _make_subword(_k)
 
 
@@ -453,7 +467,7 @@ def _make_alu_ext(dsel):
             assert rd(off) == want, f"alu_ext[{off:#04x}] = {rd(off):#x} != {want:#x}"
 
 
-for _k in ("a", "r", "c", "p"):
+for _k in WORD_CFGS:
     _make_alu_ext(_k)
 
 
@@ -503,7 +517,7 @@ def _make_branch_matrix(dsel):
                 f"branch[{i}] cond={cond} ({v1},{v2}): took={got}, want {want}"
 
 
-for _k in ("a", "r", "c", "p"):
+for _k in WORD_CFGS:
     _make_branch_matrix(_k)
 
 
@@ -540,7 +554,7 @@ def _make_subword_half(dsel):
         assert rd(0x10) == 0x00000123, f"lh (pos) {rd(0x10):#x}"
 
 
-for _k in ("a", "r", "c", "p"):
+for _k in SUBWORD_CFGS:
     _make_subword_half(_k)
 
 
@@ -723,3 +737,207 @@ async def _i2c_read(dut):
     assert slave.master_acks[-1:] == [1], "master did not NACK on READ_NACK"
     got = read_data_word(mem, DATA_BASE + 0x80, d.mem_config) & 0xFF
     assert got == 0x3C, f"I2C_DATA read-back {got:#x} != 0x3c"
+
+
+# ===========================================================================
+# 18. Bus-arbiter contention ("data wins", soc_top.v u_bus_arbiter). On the
+#     caches-off `a` build EVERY instruction fetch and EVERY data access reaches
+#     the single SPI downstream port, so a load/store-heavy sequence makes
+#     prefetch (instruction master) and the LSU (data master) contend for the
+#     arbiter every few cycles. The arbiter must resolve each conflict without
+#     dropping or corrupting a transaction — the accumulated result being correct
+#     (and the run *finishing* rather than dead-locking) is the check. The
+#     read-backs target addresses the depth-2 store queue has long since drained,
+#     so they are genuine bus reads, not store->load forwards.
+# ===========================================================================
+@soc_test("test_bus_contention")
+async def _bus_contention(dut):
+    d = DUTS["a"]
+    B = 0x100
+    vals = [11, 22, 33, 44, 55, 66, 77, 88]
+    insns = [lui(1, DATA_BASE >> 12)]
+    for i, v in enumerate(vals):              # scatter to 8 distinct addresses
+        insns += [addi(2, 0, v), sw(2, 1, B + 4 * i)]
+    insns += [addi(3, 0, 0)]                  # sum = 0
+    for i in range(len(vals)):                # un-forwarded read-backs + accumulate
+        insns += [lw(4, 1, B + 4 * i), rop("add", 3, 3, 4)]
+    insns += [sw(3, 1, B + 0x40), ebreak()]
+    _, slave = await launch(dut, "a", prog(insns))
+    assert await wait_halt(dut, "a", timeout=300_000), "no halt (bus contention)"
+    got = read_data_word(slave, DATA_BASE + B + 0x40, d.mem_config)
+    assert got == sum(vals), f"contended accumulate {got} != {sum(vals)}"
+
+
+# ===========================================================================
+# 19. Cache line fill / eviction / refill + write-through coherency (cached
+#     c/p: 256 B, 2-way, 8 B block => 16 sets). Six addresses spaced 128 B
+#     (0x80) all map to the SAME set; with only two ways, writing all six forces
+#     four conflict evictions that cycle the set, and reading them back forces
+#     refills of the evicted lines from SPI. The dcache is write-through, so
+#     every stored value is already in SPI: read_data_word (reading SPI direct)
+#     verifies coherency of resident *and* evicted lines, and the program's own
+#     load-backs verify that fill/refill/way-replacement return the right data.
+# ===========================================================================
+def _make_cache_evict(dsel):
+    d = DUTS[dsel]
+    B = 0x100
+    STRIDE = 0x80            # 128 B apart -> identical cache set (set = addr[6:3])
+    vals = [0x1A0 + j for j in range(6)]
+
+    @soc_test(f"test_cache_evict_{d.name}")
+    async def body(dut):
+        insns = [lui(1, DATA_BASE >> 12)]
+        for j, v in enumerate(vals):              # six same-set writes -> evictions
+            insns += [addi(2, 0, v), sw(2, 1, B + j * STRIDE)]
+        for j in range(len(vals)):                # read back (evicted lines refill)
+            insns += [lw(3, 1, B + j * STRIDE), sw(3, 1, 0x40 + 4 * j)]
+        insns += [ebreak()]
+        _, slave = await launch(dut, dsel, prog(insns))
+        assert await wait_halt(dut, dsel, timeout=400_000), "no halt (cache evict)"
+        for j, v in enumerate(vals):
+            direct = read_data_word(slave, DATA_BASE + B + j * STRIDE, d.mem_config)
+            assert direct == v, f"evict[{j}] SPI-direct {direct:#x} != {v:#x} (coherency)"
+            back = read_data_word(slave, DATA_BASE + 0x40 + 4 * j, d.mem_config)
+            assert back == v, f"evict[{j}] refilled {back:#x} != {v:#x}"
+
+
+for _k in CACHED:
+    _make_cache_evict(_k)
+
+
+# ===========================================================================
+# 20. LSQ backpressure / depth saturation. A burst of back-to-back posted stores
+#     longer than LSQ_DEPTH must saturate the queue: enq_ready deasserts and the
+#     core stalls until stores drain to (slow) SPI, and nothing may be dropped or
+#     reordered. Run on `a` (lsq2) and `p` (lsq8) with a burst well past each
+#     depth; every distinct value must land at its address.
+# ===========================================================================
+def _make_lsq_backpressure(dsel):
+    d = DUTS[dsel]
+    B = 0x100
+    n = max(6, d.lsq_depth + 4)           # comfortably past LSQ_DEPTH (0/2/4/8)
+
+    @soc_test(f"test_lsq_backpressure_{d.name}")
+    async def body(dut):
+        vals = [0x100 + 3 * i for i in range(n)]
+        insns = [lui(1, DATA_BASE >> 12)]
+        for i, v in enumerate(vals):      # dense stores: queue fills far faster than it drains
+            insns += [addi(2, 0, v), sw(2, 1, B + 4 * i)]
+        insns += [ebreak()]
+        _, slave = await launch(dut, dsel, prog(insns))
+        assert await wait_halt(dut, dsel, timeout=400_000), "no halt (lsq backpressure)"
+        for i, v in enumerate(vals):
+            got = read_data_word(slave, DATA_BASE + B + 4 * i, d.mem_config)
+            assert got == v, f"backpressure store[{i}] {got:#x} != {v:#x}"
+
+
+for _k in SWEEP:
+    _make_lsq_backpressure(_k)
+
+
+# ===========================================================================
+# 21. Reset synchronizer re-assert / clean restart (§7, soc_top.v:109). Run a
+#     program to halt, corrupt its signature in SPI, then re-assert rst_n and
+#     release it *without reloading*: the async-assert / sync-deassert reset path
+#     must restart the core at RESET_PC=0 and the program must run again,
+#     overwriting the corrupted signature with the correct value. A stale value
+#     means the reset did not re-trigger a full run / did not clear core state.
+# ===========================================================================
+@soc_test("test_reset_rerun")
+async def _reset_rerun(dut):
+    d = DUTS["a"]
+    B = 0x100
+    p = prog([
+        lui(1, DATA_BASE >> 12),
+        addi(2, 0, 0x2C),
+        rop("add", 3, 2, 2),          # 0x58
+        sw(3, 1, B + 0x00),
+        ebreak(),
+    ])
+    _, slave = await launch(dut, "a", p)
+    assert await wait_halt(dut, "a", timeout=100_000), "no halt (first run)"
+    assert read_data_word(slave, DATA_BASE + B, d.mem_config) == 0x58, "first run wrong"
+
+    # corrupt the signature in SPI, then pulse reset and let it run again
+    cs = _cs_for(DATA_BASE + B, d.mem_config)
+    slave.preload_word(cs, (DATA_BASE + B) & 0xFFFFFF, 0xDEAD)
+    assert read_data_word(slave, DATA_BASE + B, d.mem_config) == 0xDEAD, "corrupt failed"
+    dut.rst_n.value = 0
+    await ClockCycles(dut.clk, 6)
+    dut.rst_n.value = 1
+    assert await wait_halt(dut, "a", timeout=100_000), "no halt (second run)"
+    got = read_data_word(slave, DATA_BASE + B, d.mem_config)
+    assert got == 0x58, f"re-run signature {got:#x} != 0x58 (reset didn't restart cleanly)"
+
+
+# ===========================================================================
+# 22. x0 hardwired zero + full RV32E register file (x1..x15, no aliasing).
+# ===========================================================================
+@soc_test("test_x0_hardwired")
+async def _x0_hardwired(dut):
+    d = DUTS["a"]
+    B = 0x100
+    p = prog([
+        lui(1, DATA_BASE >> 12),
+        addi(0, 0, 0x2A),             # write x0 <- 42       : must be discarded
+        lui(0, 0xFFFFF),              # write x0 <- big U-imm : must be discarded
+        rop("add", 0, 1, 1),          # write x0 <- 2*base    : must be discarded
+        sw(0, 1, B + 0x00),           # store x0 -> must read back 0
+        ebreak(),
+    ])
+    _, slave = await launch(dut, "a", p)
+    assert await wait_halt(dut, "a", timeout=100_000), "no halt (x0)"
+    got = read_data_word(slave, DATA_BASE + B, d.mem_config)
+    assert got == 0, f"x0 not hardwired: read back {got:#x} != 0"
+
+
+@soc_test("test_regfile_all")
+async def _regfile_all(dut):
+    d = DUTS["a"]
+    B = 0x100
+    # x1 = data base (also the store base — if x1 aliased, every store would
+    # miss its address and the read-backs would fail). x2..x15 get distinct
+    # values; each stored to its own slot, so any read/write-port aliasing shows
+    # up as a wrong or duplicated value.
+    vals = {r: 0x100 + r for r in range(2, 16)}   # RV32E: x0..x15
+    insns = [lui(1, DATA_BASE >> 12)]
+    for r, v in vals.items():
+        insns += [addi(r, 0, v)]                  # set all regs first (no clobber)
+    for r in vals:
+        insns += [sw(r, 1, B + 4 * r)]            # then store each
+    insns += [ebreak()]
+    _, slave = await launch(dut, "a", prog(insns))
+    assert await wait_halt(dut, "a", timeout=200_000), "no halt (regfile)"
+    for r, v in vals.items():
+        got = read_data_word(slave, DATA_BASE + B + 4 * r, d.mem_config)
+        assert got == v, f"x{r} = {got:#x} != {v:#x} (regfile aliasing?)"
+
+
+# ===========================================================================
+# 23. SPI chip-select routing (FLASH_RAM `a`, arch §5.2 / _cs_for). Instruction
+#     fetches must drive CS0 (code flash), data-region accesses CS1 (data SRAM).
+#     SpiMemSlave records every (cs, opcode); after a run that both fetches and
+#     stores to data, assert: >=1 READ on CS0 (fetch), >=1 WRITE on CS1 (data
+#     store), and NEVER a WRITE on CS0 (code chip is read-only). A swapped-CS
+#     decode violates one of these even when the returned data values look right.
+# ===========================================================================
+@soc_test("test_cs_routing")
+async def _cs_routing(dut):
+    B = 0x100
+    p = prog([
+        lui(1, DATA_BASE >> 12),
+        addi(2, 0, 0x5A),
+        sw(2, 1, B + 0x00),
+        lw(3, 1, B + 0x00),
+        sw(3, 1, B + 0x04),
+        ebreak(),
+    ])
+    _, slave = await launch(dut, "a", p)
+    assert await wait_halt(dut, "a", timeout=100_000), "no halt (cs routing)"
+    txns = slave.transactions
+    cs0_reads = [t for t in txns if t["cs"] == 0 and t["opcode"] == CMD_READ]
+    cs1_writes = [t for t in txns if t["cs"] == 1 and t["opcode"] == CMD_WRITE]
+    cs0_writes = [t for t in txns if t["cs"] == 0 and t["opcode"] == CMD_WRITE]
+    assert cs0_reads, "no CS0 read (code fetch) transaction seen"
+    assert cs1_writes, "no CS1 write (data store) transaction seen"
+    assert not cs0_writes, f"code chip CS0 was written {len(cs0_writes)}x -- CS swapped?"

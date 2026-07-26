@@ -36,7 +36,7 @@ that infrastructure directly.
 ## Scenarios
 
 Implemented tests are named in parentheses (`test_soc_top.py`); a `{cfg}` suffix
-means one instance per config in the axis (see §8).
+means one instance per config in the axis (see §9).
 
 1. **Smoke / bring-up** (`test_sysid_{a,r,c,s,p}`). After reset, a program reads
    `SYS_ID` and stores it as the signature; the bench checks it equals the
@@ -89,28 +89,60 @@ means one instance per config in the axis (see §8).
    `dbg_fetch_stall` during a starved fetch; `dbg_mem_stall` during a load wait
    (an *un-forwarded* load, so it reaches the bus); `dbg_lsq_busy` during a
    posted store; and `dbg_lsq_busy` low once `halted` rises (the §2.2 drain gate).
-8. **Config cross-section (§9.3, representative).** Five concrete DUTs in the tb
-   cover the architecturally-visible axes plus a cached build and the pipelined
-   speed build:
-   - `a` — area preset: `MULTICYCLE`, `FLASH_RAM`, `ENABLE_SUBWORD=1`, pf2/lsq2, caches off
-   - `r` — `MULTICYCLE`, `RAM_ONLY`, `ENABLE_SUBWORD=1`, pf2/lsq2, caches off
-   - `c` — cached: `MULTICYCLE`, `FLASH_RAM`, 256 B / 2-way / 8 B block, `WRITEALLOCATE`
-   - `s` — `MULTICYCLE`, `ENABLE_SUBWORD=0` (subword-disabled halt path)
-   - `p` — **speed build** (arch §3 preset): `PIPELINED`, `OPT_GOAL=SPEED`,
-     `FLASH_RAM`, `ENABLE_SUBWORD=1`, `PREFETCH_DEPTH=8`/`LSQ_DEPTH=8`,
-     256 B / 2-way / 8 B, `WRITEALLOCATE`
+8. **Integration stress — logic `soc_top` uniquely owns.** These target the
+   integration layer (arbiter, demux, reset sync, backpressure, caches) rather
+   than per-instruction correctness (which the submodule benches carry):
+   - **Bus-arbiter contention** (`test_bus_contention`, caches-off `a`): a
+     load/store-heavy run makes prefetch (instruction master) and the LSU (data
+     master) contend for the single SPI port every few cycles; a correct
+     accumulated result — and finishing without deadlock — proves the 2:1
+     "data-wins" arbiter never drops/corrupts a transaction.
+   - **Cache fill / eviction / refill + coherency** (`test_cache_evict_{c,p}`):
+     six addresses spaced 128 B share one 2-way set, forcing four conflict
+     evictions and refills; because the dcache is write-through, `read_data_word`
+     (SPI-direct) verifies coherency of resident and evicted lines while the
+     program's own load-backs verify fill/refill/way-replacement.
+   - **LSQ backpressure** (`test_lsq_backpressure_{a,p}`): a store burst longer
+     than `LSQ_DEPTH` (6 on lsq2, 12 on lsq8) saturates the queue (enq_ready
+     deasserts, core stalls); every value must still land, in order.
+   - **Reset re-assert** (`test_reset_rerun`): run to halt, corrupt the signature
+     in SPI, pulse `rst_n` without reloading; the async-assert/sync-deassert
+     reset must restart the core at `RESET_PC` and re-run, restoring the value.
+   - **Chip-select routing** (`test_cs_routing`, FLASH_RAM `a`): from
+     `SpiMemSlave.transactions`, fetches read CS0, data stores write CS1, and CS0
+     is never written — catches a swapped-CS decode the value checks would miss.
+   - **`x0` + register file** (`test_x0_hardwired`, `test_regfile_all`): writes to
+     `x0` are discarded; distinct values in `x1..x15` store back with no aliasing.
+9. **Config cross-section (§9.3) — the build sweep.** The tb instantiates a
+   parameter sweep of prefetch/LSQ depth × caches-off/on × core arch, plus two
+   orthogonal-axis builds. All "caches on" builds use the same preset:
+   256 B / 2-way / 8 B block, `WRITEALLOCATE`; multicycle builds `OPT_GOAL=AREA`,
+   pipeline builds `OPT_GOAL=SPEED`. Keys match `rv32soc.DUTS`:
 
-   The config-sensitive scenarios (ALU, load/store, subword) run on `a`/`r`/`c`
-   **and `p`** asserting the **same** expected constants — that identity *is* the
-   "identical architectural results across configs" check (now including
-   MULTICYCLE vs PIPELINED); only cycle counts differ. A `p`-only
-   hazard-heavy integration test (`test_pipeline_speed_loop`: a dependent
-   accumulate chain + a taken back-edge branch and JAL each iteration) exercises
-   forwarding and redirect-flush through the pipelined core with pf8/lsq8 + both
-   caches. The self-modifying-code carve-out (`ICACHE_SIZE > 0` on writable code)
-   is excluded per §3/§5.4. Prefetch/LSQ **depth** variation and `WRITETHROUGH`
-   vs `WRITEALLOCATE` beyond these presets are non-architectural (cycle-count
-   only) and left to a regression sweep.
+   | key | core | pf/lsq | caches | notes |
+   |-----|------|--------|--------|-------|
+   | `m0` / `m0c`   | MULTICYCLE | 0 | off / on | |
+   | `a` / `c`      | MULTICYCLE | 2 | off / on | `a` = area preset |
+   | `m4` / `m4c`   | MULTICYCLE | 4 | off / on | |
+   | `pl4` / `pl4c` | PIPELINED  | 4 | off / on | |
+   | `pl8` / `p`    | PIPELINED  | 8 | off / on | `p` = arch §3 speed preset |
+   | `r`  | MULTICYCLE | 2 | off | `RAM_ONLY` (mem-config axis) |
+   | `s`  | MULTICYCLE | 2 | off | `ENABLE_SUBWORD=0` (subword-disabled axis) |
+
+   The config-sensitive scenarios run across the **whole matrix** asserting the
+   **same** golden constants — that identity *is* the "identical architectural
+   results across configs" check (spanning MULTICYCLE vs PIPELINED, every
+   prefetch/LSQ depth, and caches off vs on); only cycle counts differ. Word-only
+   feature tests (ALU base + ext, load/store, branch matrix) run on every build
+   including `r` and `s`; sub-word tests run on every subword-enabled build (all
+   but `s`); `test_cache_evict_*` runs on all five caches-on builds;
+   `test_lsq_backpressure_*` runs on all ten sweep builds with a burst sized to
+   each build's `LSQ_DEPTH`. A `p`-only hazard-heavy integration test
+   (`test_pipeline_speed_loop`) exercises forwarding + redirect-flush through the
+   pipelined core with pf8/lsq8 + both caches. The self-modifying-code carve-out
+   (`ICACHE_SIZE > 0` on writable code) is excluded per §3/§5.4; `WRITETHROUGH`
+   vs `WRITEALLOCATE` beyond the caches-on preset remains a cycle-count-only axis
+   left to a dedicated sweep.
 
 ## Coverage & checking
 

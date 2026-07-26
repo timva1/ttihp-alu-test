@@ -414,14 +414,38 @@ class Dut:
         self.lsq_depth = lsq_depth
 
 
+# The build matrix sweeps prefetch/LSQ depth × caches-off/on × core arch, plus
+# two orthogonal-axis builds (RAM_ONLY `r`, subword-disabled `s`). "Caches on"
+# always means the current cached preset: 256 B / 2-way / 8 B block /
+# WRITEALLOCATE (the params expected_sys_id fingerprints). Multicycle builds use
+# OPT_GOAL=AREA, pipeline builds OPT_GOAL=SPEED (set in the tb; not fingerprinted).
 DUTS = {
-    "a": Dut("a_", "FLASH_RAM", subword=True, name="area"),
+    # ---- orthogonal-axis builds (outside the pf/lsq/cache/arch sweep) --------
     "r": Dut("r_", "RAM_ONLY", subword=True, name="ram_only"),
-    "c": Dut("c_", "FLASH_RAM", subword=True, cached=True, name="cached"),
     "s": Dut("s_", "FLASH_RAM", subword=False, name="subword_off"),
+
+    # ---- multicycle sweep: pf/lsq depth {0,2,4} × caches {off, on} -----------
+    "m0":  Dut("m0_",  "FLASH_RAM", subword=True, name="mc_pf0",
+               prefetch_depth=0, lsq_depth=0),
+    "m0c": Dut("m0c_", "FLASH_RAM", subword=True, cached=True, name="mc_pf0_cached",
+               prefetch_depth=0, lsq_depth=0),
+    "a":   Dut("a_",   "FLASH_RAM", subword=True, name="mc_pf2"),          # pf2/lsq2 off
+    "c":   Dut("c_",   "FLASH_RAM", subword=True, cached=True, name="mc_pf2_cached"),
+    "m4":  Dut("m4_",  "FLASH_RAM", subword=True, name="mc_pf4",
+               prefetch_depth=4, lsq_depth=4),
+    "m4c": Dut("m4c_", "FLASH_RAM", subword=True, cached=True, name="mc_pf4_cached",
+               prefetch_depth=4, lsq_depth=4),
+
+    # ---- pipeline sweep: pf/lsq depth {4,8} × caches {off, on} ---------------
+    "pl4":  Dut("pl4_",  "FLASH_RAM", subword=True, name="pl_pf4",
+                core_arch="PIPELINED", prefetch_depth=4, lsq_depth=4),
+    "pl4c": Dut("pl4c_", "FLASH_RAM", subword=True, cached=True, name="pl_pf4_cached",
+                core_arch="PIPELINED", prefetch_depth=4, lsq_depth=4),
+    "pl8":  Dut("pl8_",  "FLASH_RAM", subword=True, name="pl_pf8",
+                core_arch="PIPELINED", prefetch_depth=8, lsq_depth=8),
     # arch §3 speed-build preset: pipelined core + deep FIFOs + both caches.
-    "p": Dut("p_", "FLASH_RAM", subword=True, cached=True, name="speed",
-             core_arch="PIPELINED", prefetch_depth=8, lsq_depth=8),
+    "p":    Dut("p_",    "FLASH_RAM", subword=True, cached=True, name="speed",
+                core_arch="PIPELINED", prefetch_depth=8, lsq_depth=8),
 }
 
 
