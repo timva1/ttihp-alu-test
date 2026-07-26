@@ -24,15 +24,25 @@ import functools
 
 import cocotb
 from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb.utils import get_sim_time
+
+from common.uart_model import UartRxModel
 
 import rv32soc as rv
 from rv32soc import (
     DUTS, DATA_BASE, PERIPH_BASE,
-    UART_DATA, UART_STATUS, SYS_ID_OFF,
-    prog, lui, addi, andi, rop, sw, lw, sb, lb, lbu, sh, lh,
+    UART_DATA, UART_STATUS, UART_DIV, SPI_DIV_OFF, SYS_ID_OFF,
+    I2C_CMD, I2C_STATUS, I2C_DATA, I2C_DIV,
+    I2C_START, I2C_WRITE, I2C_READ_ACK, I2C_READ_NACK, I2C_STOP,
+    I2C_ST_BUSY, I2C_ST_NACK, I2cPort, I2CSlave,
+    prog, lui, addi, andi, rop, iop, slli, srli, srai,
+    sw, lw, sb, lb, lbu, sh, lh, lhu,
     branch, jal, jalr, auipc, ecall, ebreak, illegal,
-    BEQ, BNE, expected_sys_id, read_data_word, wait_halt, idle_and_reset, launch,
+    BEQ, BNE, BLT, BGE, BLTU, BGEU,
+    expected_sys_id, read_data_word, wait_halt, idle_and_reset, launch,
 )
+
+MASK32 = 0xFFFF_FFFF
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +98,7 @@ def _make_sysid(dsel):
         assert got == exp, f"SYS_ID {got:#010x} != expected {exp:#010x}"
 
 
-for _k in ("a", "r", "c", "s"):
+for _k in ("a", "r", "c", "s", "p"):
     _make_sysid(_k)
 
 
@@ -126,7 +136,7 @@ def _make_alu(dsel):
         assert rd(0x10) == (100 & 30), f"and {rd(0x10)}"
 
 
-for _k in ("a", "r", "c"):
+for _k in ("a", "r", "c", "p"):
     _make_alu(_k)
 
 
@@ -153,7 +163,7 @@ def _make_loadstore(dsel):
         assert rd(0x24) == 0x123, f"loaded-back {rd(0x24):#x}"
 
 
-for _k in ("a", "r", "c"):
+for _k in ("a", "r", "c", "p"):
     _make_loadstore(_k)
 
 
@@ -182,7 +192,7 @@ def _make_subword(dsel):
         assert rd(0x38) == 0xFFFF_FFFF, f"lb  {rd(0x38):#x}"
 
 
-for _k in ("a", "r", "c"):
+for _k in ("a", "r", "c", "p"):
     _make_subword(_k)
 
 
@@ -307,19 +317,31 @@ async def _uart_loopback(dut):
 
 
 # ===========================================================================
-# 8. Debug taps (§7): dbg_spi_active pulses and dbg_retire toggles during a run.
+# 8. Debug taps (§7): every tap must assert at least once during a load/store
+#    run — dbg_spi_active (bus access), dbg_retire (per-retire toggle),
+#    dbg_fetch_stall (starved fetch), dbg_mem_stall (load wait), dbg_lsq_busy
+#    (posted store). Plus the §2.2 drain gate: dbg_lsq_busy is low once halted.
 # ===========================================================================
 @soc_test("test_debug_taps")
 async def _debug_taps(dut):
-    seen = {"spi": False, "retire_changed": False}
+    seen = {"spi": False, "retire_changed": False,
+            "fetch_stall": False, "mem_stall": False, "lsq_busy": False}
+    # The load targets a *different* address than the store (code region @0) so
+    # it misses LSQ store->load forwarding and issues a real bus read — that is
+    # what raises load_pending / dbg_mem_stall.
     p = prog([
         lui(1, DATA_BASE >> 12),
         addi(2, 0, 7),
-        sw(2, 1, LB + 0x00),
+        sw(2, 1, LB + 0x00),          # posted store -> lsq_busy
+        lw(3, 0, 0x00),               # un-forwarded load (bus read) -> mem_stall
+        sw(3, 1, LB + 0x04),
         ebreak(),
     ])
     spi = getattr(dut, "a_dbg_spi_active")
     retire = getattr(dut, "a_dbg_retire")
+    fetch_stall = getattr(dut, "a_dbg_fetch_stall")
+    mem_stall = getattr(dut, "a_dbg_mem_stall")
+    lsq_busy = getattr(dut, "a_dbg_lsq_busy")
 
     async def monitor():
         last = None
@@ -328,6 +350,12 @@ async def _debug_taps(dut):
             await Timer(1, unit="ns")
             if int(spi.value) == 1:
                 seen["spi"] = True
+            if int(fetch_stall.value) == 1:
+                seen["fetch_stall"] = True
+            if int(mem_stall.value) == 1:
+                seen["mem_stall"] = True
+            if int(lsq_busy.value) == 1:
+                seen["lsq_busy"] = True
             rv_now = int(retire.value)
             if last is not None and rv_now != last:
                 seen["retire_changed"] = True
@@ -338,3 +366,360 @@ async def _debug_taps(dut):
     assert await wait_halt(dut, "a"), "no halt (debug taps)"
     assert seen["spi"], "dbg_spi_active never asserted during a run"
     assert seen["retire_changed"], "dbg_retire never toggled"
+    assert seen["fetch_stall"], "dbg_fetch_stall never asserted during a run"
+    assert seen["mem_stall"], "dbg_mem_stall never asserted during a load"
+    assert seen["lsq_busy"], "dbg_lsq_busy never asserted during a posted store"
+    # §2.2 drain gate: halted only rises after the LSQ has drained.
+    assert int(lsq_busy.value) == 0, "dbg_lsq_busy still high at halt (not drained)"
+
+
+# ===========================================================================
+# 9. Pipelined speed build (p_): hazard-heavy integration — a dependent
+#    accumulate chain (forwarding), a taken back-edge branch + JAL each
+#    iteration (redirect flush), all through pf8/lsq8 + both caches. This is
+#    the SoC-level exercise of what the pipeline adds over the multicycle core.
+# ===========================================================================
+@soc_test("test_pipeline_speed_loop")
+async def _pipeline_speed_loop(dut):
+    d = DUTS["p"]
+    N = 12
+    p = prog([
+        lui(1, DATA_BASE >> 12),          # 0  x1 = data base
+        addi(2, 0, 0),                    # 4  sum = 0
+        addi(3, 0, 1),                    # 8  i = 1
+        addi(4, 0, N + 1),                # 12 limit = N+1
+        # loop @16:
+        branch(BGE, 3, 4, 16),            # 16 if i >= limit -> exit (+16 = byte32)
+        rop("add", 2, 2, 3),              # 20 sum += i   (forwarded sum + i)
+        addi(3, 3, 1),                    # 24 i++        (self-dependent)
+        jal(0, -12 & 0x1FFFFF),           # 28 back to loop @16 (redirect flush)
+        # exit @32:
+        sw(2, 1, LB + 0x00),              # 32 store the running sum
+        ebreak(),                         # 36
+    ])
+    _, slave = await launch(dut, "p", p)
+    assert await wait_halt(dut, "p", timeout=200_000), "no halt (pipeline loop)"
+    got = read_data_word(slave, DATA_BASE + LB + 0x00, d.mem_config)
+    assert got == N * (N + 1) // 2, f"pipeline sum {got} != {N * (N + 1) // 2}"
+
+
+# ===========================================================================
+# 10. Extended ALU (§9.2 scenario 2 completion): shifts (SLL/SRL/SRA + I-forms),
+#     set-less-than signed/unsigned (SLT/SLTU + I-forms), the remaining OP-IMM
+#     logic (XORI/ORI), LUI and AUIPC value checks. Same golden constants on
+#     a/r/c/p = identical architectural results across configs (§9.3).
+#     Signatures live at 0x100 (> code) so they never alias code in RAM_ONLY.
+# ===========================================================================
+def _make_alu_ext(dsel):
+    d = DUTS[dsel]
+    B = 0x100
+
+    @soc_test(f"test_alu_ext_{d.name}")
+    async def body(dut):
+        insns = [
+            lui(1, DATA_BASE >> 12),
+            addi(2, 0, 16),               # x2 = 16
+            addi(3, 0, 2),                # x3 = 2
+            addi(4, 0, -16),              # x4 = 0xFFFFFFF0
+            rop("sll", 5, 2, 3),  sw(5, 1, B + 0x00),   # 16<<2 = 64
+            rop("srl", 5, 2, 3),  sw(5, 1, B + 0x04),   # 16>>2 = 4
+            rop("sra", 5, 4, 3),  sw(5, 1, B + 0x08),   # -16>>2 = -4 (arith)
+            rop("slt", 5, 4, 3),  sw(5, 1, B + 0x0C),   # (-16 < 2)  signed = 1
+            rop("slt", 5, 3, 4),  sw(5, 1, B + 0x10),   # (2 < -16)  signed = 0
+            rop("sltu", 5, 4, 3), sw(5, 1, B + 0x14),   # (0xF..F0 < 2) unsigned = 0
+            rop("sltu", 5, 3, 4), sw(5, 1, B + 0x18),   # (2 < 0xF..F0) unsigned = 1
+            slli(5, 2, 1),        sw(5, 1, B + 0x1C),   # 16<<1 = 32
+            srai(5, 4, 1),        sw(5, 1, B + 0x20),   # -16>>1 = -8 (arith)
+            srli(5, 4, 1),        sw(5, 1, B + 0x24),   # 0xFFFFFFF0>>1 = 0x7FFFFFF8
+            lui(5, 0xABCDE),      sw(5, 1, B + 0x28),   # 0xABCDE000
+            iop("slti", 5, 4, -1),  sw(5, 1, B + 0x2C), # (-16 < -1) signed = 1
+            iop("sltiu", 5, 3, 5),  sw(5, 1, B + 0x30), # (2 < 5) unsigned = 1
+            iop("xori", 5, 2, 0xF), sw(5, 1, B + 0x34), # 16 ^ 15 = 31
+            iop("ori", 5, 2, 0x3),  sw(5, 1, B + 0x38), # 16 | 3 = 19
+        ]
+        auipc_pc = 4 * len(insns)          # RESET_PC=0, so PC == byte index
+        insns += [auipc(6, 0), sw(6, 1, B + 0x3C), ebreak()]
+
+        _, slave = await launch(dut, dsel, prog(insns))
+        assert await wait_halt(dut, dsel, timeout=300_000), "no halt (alu_ext)"
+        rd = lambda off: read_data_word(slave, DATA_BASE + B + off, d.mem_config)
+        exp = {
+            0x00: 64, 0x04: 4, 0x08: (-4) & MASK32, 0x0C: 1, 0x10: 0,
+            0x14: 0, 0x18: 1, 0x1C: 32, 0x20: (-8) & MASK32, 0x24: 0x7FFFFFF8,
+            0x28: 0xABCDE000, 0x2C: 1, 0x30: 1, 0x34: 31, 0x38: 19,
+            0x3C: auipc_pc,
+        }
+        for off, want in exp.items():
+            assert rd(off) == want, f"alu_ext[{off:#04x}] = {rd(off):#x} != {want:#x}"
+
+
+for _k in ("a", "r", "c", "p"):
+    _make_alu_ext(_k)
+
+
+# ===========================================================================
+# 11. Branch matrix (§9.2 scenario 4): all six branches, taken and not-taken.
+#     Each block stores 1 if the branch is taken, 0 if it falls through. The
+#     BLTU/BGEU operands are chosen so the signed and unsigned verdicts differ
+#     (e.g. BLTU(1, -1) is taken while BLT(1, -1) is not), so a signed/unsigned
+#     mix-up flips the stored value. Runs on a/r/c/p (identical results).
+# ===========================================================================
+def _branch_block(cond, v1, v2, off, base=1):
+    """6 insns: store 1 to `off` iff the branch is taken, else 0."""
+    return [
+        addi(2, 0, v1),
+        addi(3, 0, v2),
+        addi(5, 0, 1),                 # assume taken -> 1
+        branch(cond, 2, 3, 8),         # if taken, skip the "addi 0" below
+        addi(5, 0, 0),                 # only reached when not taken -> 0
+        sw(5, base, off),
+    ]
+
+
+def _make_branch_matrix(dsel):
+    d = DUTS[dsel]
+    B = 0x200
+    # (cond, v1, v2, expected_taken)
+    cases = [
+        (BEQ, 5, 5, 1),   (BEQ, 5, 6, 0),
+        (BNE, 5, 6, 1),   (BNE, 7, 7, 0),
+        (BLT, -1, 1, 1),  (BLT, 1, -1, 0),      # signed
+        (BGE, 1, -1, 1),  (BGE, -1, 1, 0),      # signed
+        (BLTU, 1, -1, 1), (BLTU, -1, 1, 0),     # unsigned (differ from signed)
+        (BGEU, -1, 1, 1), (BGEU, 1, -1, 0),     # unsigned (differ from signed)
+    ]
+
+    @soc_test(f"test_branch_matrix_{d.name}")
+    async def body(dut):
+        insns = [lui(1, DATA_BASE >> 12)]
+        for i, (cond, v1, v2, _exp) in enumerate(cases):
+            insns += _branch_block(cond, v1, v2, B + 4 * i)
+        insns += [ebreak()]
+        _, slave = await launch(dut, dsel, prog(insns))
+        assert await wait_halt(dut, dsel, timeout=400_000), "no halt (branch matrix)"
+        for i, (cond, v1, v2, want) in enumerate(cases):
+            got = read_data_word(slave, DATA_BASE + B + 4 * i, d.mem_config)
+            assert got == want, \
+                f"branch[{i}] cond={cond} ({v1},{v2}): took={got}, want {want}"
+
+
+for _k in ("a", "r", "c", "p"):
+    _make_branch_matrix(_k)
+
+
+# ===========================================================================
+# 12. Subword half-word ops (§9.2 scenario 3): SH / LH / LHU byte-lane extract
+#     and half-word sign/zero extension (subword-enabled a/r/c/p).
+# ===========================================================================
+def _make_subword_half(dsel):
+    d = DUTS[dsel]
+    B = 0x80
+
+    @soc_test(f"test_subword_half_{d.name}")
+    async def body(dut):
+        p = prog([
+            lui(1, DATA_BASE >> 12),
+            lui(7, 0xABCD),               # 0xABCD000
+            srli(7, 7, 12),               # x7 = 0x0000ABCD (bit15 set)
+            sh(7, 1, B + 0x00),           # store low half 0xABCD
+            lhu(8, 1, B + 0x00),          # 0x0000ABCD (zero-extended)
+            lh(9, 1, B + 0x00),           # 0xFFFFABCD (sign-extended)
+            sw(8, 1, B + 0x04),
+            sw(9, 1, B + 0x08),
+            addi(10, 0, 0x123),           # 0x00000123 (bit15 clear)
+            sh(10, 1, B + 0x0C),
+            lh(11, 1, B + 0x0C),          # 0x00000123 (no over-extension)
+            sw(11, 1, B + 0x10),
+            ebreak(),
+        ])
+        _, slave = await launch(dut, dsel, p)
+        assert await wait_halt(dut, dsel, timeout=200_000), "no halt (subword half)"
+        rd = lambda off: read_data_word(slave, DATA_BASE + B + off, d.mem_config)
+        assert rd(0x04) == 0x0000ABCD, f"lhu {rd(0x04):#x}"
+        assert rd(0x08) == 0xFFFFABCD, f"lh (neg) {rd(0x08):#x}"
+        assert rd(0x10) == 0x00000123, f"lh (pos) {rd(0x10):#x}"
+
+
+for _k in ("a", "r", "c", "p"):
+    _make_subword_half(_k)
+
+
+# ===========================================================================
+# 13. More halt causes (§2.2): ECALL, misaligned SW, misaligned LH. Each must
+#     assert `halted` (mirrors the illegal/misaligned-LW/reserved tests above).
+# ===========================================================================
+@soc_test("test_halt_ecall")
+async def _halt_ecall(dut):
+    _, _slave = await launch(dut, "a", prog([ecall(), ebreak()]))
+    assert await wait_halt(dut, "a", timeout=40_000), "ECALL did not halt"
+
+
+@soc_test("test_halt_misaligned_store")
+async def _halt_misaligned_store(dut):
+    p = prog([lui(1, DATA_BASE >> 12), sw(2, 1, 0x401), ebreak()])   # +0x401 misaligned word
+    _, _slave = await launch(dut, "a", p)
+    assert await wait_halt(dut, "a", timeout=60_000), "misaligned store did not halt"
+
+
+@soc_test("test_halt_misaligned_lh")
+async def _halt_misaligned_lh(dut):
+    p = prog([lui(1, DATA_BASE >> 12), lh(2, 1, 0x401), ebreak()])   # odd addr -> half misaligned
+    _, _slave = await launch(dut, "a", p)
+    assert await wait_halt(dut, "a", timeout=60_000), "misaligned LH did not halt"
+
+
+# ===========================================================================
+# 14. RAM_ONLY: a store into the code region SUCCEEDS (mirror of the FLASH_RAM
+#     region-fault test_halt_store_ro_code). If it faulted, the CPU would halt
+#     at the store and never write the signature — so a correct read-back proves
+#     the store was accepted and completed.
+# ===========================================================================
+@soc_test("test_ramonly_writable_code")
+async def _ramonly_writable_code(dut):
+    d = DUTS["r"]
+    p = prog([
+        lui(1, DATA_BASE >> 12),
+        addi(2, 0, 0x5A),
+        sw(2, 0, 0x200),              # store into code region (RAM in RAM_ONLY)
+        lw(3, 0, 0x200),              # read it back
+        sw(3, 1, 0x80),               # signature (data region)
+        ebreak(),
+    ])
+    _, slave = await launch(dut, "r", p)
+    assert await wait_halt(dut, "r", timeout=100_000), "no halt (ramonly writable code)"
+    got = read_data_word(slave, DATA_BASE + 0x80, d.mem_config)
+    assert got == 0x5A, f"code-region store/load-back = {got:#x} != 0x5a (faulted?)"
+
+
+# ===========================================================================
+# 15. UART TX-pin decode (§9.2 scenario 6): the program sets a short UART_DIV
+#     and writes UART_DATA; a bench-side UartRxModel decodes the uart_tx pin at
+#     that divisor and checks the byte + stop bit. Independently exercises
+#     UART_DIV and the TX framing (the loopback test only checks the RX byte).
+# ===========================================================================
+@soc_test("test_uart_tx_decode")
+async def _uart_tx_decode(dut):
+    DIV = 7
+    result = {}
+    rxm = UartRxModel(getattr(dut, "a_uart_tx"), dut.clk)
+
+    async def capture():
+        byte, stop = await rxm.recv_frame(DIV)
+        result["byte"] = byte
+        result["stop"] = stop
+
+    p = prog([
+        lui(2, PERIPH_BASE >> 12),
+        addi(3, 0, DIV),
+        sw(3, 2, UART_DIV),           # program the baud divisor
+        addi(4, 0, 0x41),             # 'A'
+        sw(4, 2, UART_DATA),          # transmit
+        ebreak(),
+    ])
+    await launch(dut, "a", p)
+    cocotb.start_soon(capture())      # after reset release: uart_tx is idle-high
+    assert await wait_halt(dut, "a", timeout=200_000), "no halt (uart tx decode)"
+    # Let the (short) frame finish on the pin after the DATA write.
+    await ClockCycles(dut.clk, 14 * (DIV + 1))
+    assert result.get("byte") == 0x41, f"decoded tx byte {result.get('byte')} != 0x41"
+    assert result.get("stop") == 1, f"bad stop bit {result.get('stop')} (framing)"
+
+
+# ===========================================================================
+# 16. SPI_DIV (§9.2 scenario 6): a program write to SPI_DIV observably changes
+#     the SCK period. The reset divisor is 4 (SCK full period = 2*4 = 8 sysclk);
+#     the program sets it to 2 (period 4). The bench records SCK-rising deltas
+#     across the run and confirms both the default period (8, before the write)
+#     and the new period (4, after) appear — the change is observable.
+# ===========================================================================
+@soc_test("test_spi_div_change")
+async def _spi_div_change(dut):
+    NEW_DIV = 2
+    sck = getattr(dut, "a_sck")
+    periods = []
+
+    async def monitor():
+        prev = None
+        while True:
+            await RisingEdge(sck)
+            t = get_sim_time("ns")
+            if prev is not None:
+                periods.append(round((t - prev) / 10))    # sysclk = 10 ns
+            prev = t
+
+    p = prog([
+        lui(2, PERIPH_BASE >> 12),
+        addi(3, 0, NEW_DIV),
+        sw(3, 2, SPI_DIV_OFF),        # SPI_DIV = 2 (period 4)
+        lui(1, DATA_BASE >> 12),
+        addi(4, 0, 0x77),
+        sw(4, 1, 0x80),               # data traffic after the div change
+        lw(5, 1, 0x80),
+        sw(5, 1, 0x84),
+        ebreak(),
+    ])
+    cocotb.start_soon(monitor())
+    await launch(dut, "a", p)
+    assert await wait_halt(dut, "a", timeout=200_000), "no halt (spi div change)"
+    assert 8 in periods, f"default SCK period (8) never seen: {sorted(set(periods))}"
+    assert 2 * NEW_DIV in periods, \
+        f"new SCK period ({2*NEW_DIV}) never seen after SPI_DIV write: {sorted(set(periods))}"
+
+
+# ===========================================================================
+# 17. I2C through MMIO (§9.2 scenario 6): the program drives the i2c_master with
+#     START/WRITE/STOP and START/WRITE(R)/READ_NACK sequences; a bench-side
+#     I2CSlave is the golden reference for the byte-level protocol.
+# ===========================================================================
+def _i2c_op(base, tmp_cmd, tmp_poll, cmd, data=0):
+    """Issue one I2C primitive via MMIO and busy-poll I2C_STATUS until done."""
+    return [
+        addi(tmp_cmd, 0, (cmd << 8) | (data & 0xFF)),   # (cmd<<8)|data <= 0x4FF fits imm
+        sw(tmp_cmd, base, I2C_CMD),
+        lw(tmp_poll, base, I2C_STATUS),                 # poll:
+        andi(tmp_poll, tmp_poll, 1 << I2C_ST_BUSY),
+        branch(BNE, tmp_poll, 0, -8),                   # while busy -> back to the lw
+    ]
+
+
+@soc_test("test_i2c_write")
+async def _i2c_write(dut):
+    d = DUTS["a"]
+    slave = I2CSlave(I2cPort(dut, "a_"), ack=True)
+    ADDR_W = (0x50 << 1) | 0                            # 0xA0
+    insns = [lui(2, PERIPH_BASE >> 12), addi(3, 0, 2), sw(3, 2, I2C_DIV)]
+    insns += _i2c_op(2, 4, 5, I2C_START)
+    insns += _i2c_op(2, 4, 5, I2C_WRITE, ADDR_W)
+    insns += _i2c_op(2, 4, 5, I2C_WRITE, 0x5A)
+    insns += _i2c_op(2, 4, 5, I2C_STOP)
+    insns += [lw(6, 2, I2C_STATUS), lui(1, DATA_BASE >> 12), sw(6, 1, 0x80), ebreak()]
+
+    _, mem = await launch(dut, "a", prog(insns))
+    cocotb.start_soon(slave.run())
+    assert await wait_halt(dut, "a", timeout=600_000), "no halt (i2c write)"
+    assert slave.saw_start >= 1, "no I2C start condition"
+    assert slave.saw_stop >= 1, "no I2C stop condition"
+    assert slave.rx_bytes[-2:] == [ADDR_W, 0x5A], f"slave saw {slave.rx_bytes}"
+    st = read_data_word(mem, DATA_BASE + 0x80, d.mem_config)
+    assert (st >> I2C_ST_BUSY) & 1 == 0, "busy still set after sequence"
+    assert (st >> I2C_ST_NACK) & 1 == 0, "nack set despite ACKing slave"
+
+
+@soc_test("test_i2c_read")
+async def _i2c_read(dut):
+    d = DUTS["a"]
+    slave = I2CSlave(I2cPort(dut, "a_"), ack=True, tx_queue=[0x3C])
+    ADDR_R = (0x50 << 1) | 1                            # 0xA1
+    insns = [lui(2, PERIPH_BASE >> 12), addi(3, 0, 2), sw(3, 2, I2C_DIV)]
+    insns += _i2c_op(2, 4, 5, I2C_START)
+    insns += _i2c_op(2, 4, 5, I2C_WRITE, ADDR_R)
+    insns += _i2c_op(2, 4, 5, I2C_READ_NACK)
+    insns += [lw(6, 2, I2C_DATA), lui(1, DATA_BASE >> 12), sw(6, 1, 0x80), ebreak()]
+
+    _, mem = await launch(dut, "a", prog(insns))
+    cocotb.start_soon(slave.run())
+    assert await wait_halt(dut, "a", timeout=600_000), "no halt (i2c read)"
+    assert slave.addr_bytes[-1:] == [ADDR_R], f"addr byte {slave.addr_bytes}"
+    assert slave.master_acks[-1:] == [1], "master did not NACK on READ_NACK"
+    got = read_data_word(mem, DATA_BASE + 0x80, d.mem_config) & 0xFF
+    assert got == 0x3C, f"I2C_DATA read-back {got:#x} != 0x3c"

@@ -123,6 +123,10 @@ UART_DATA, UART_STATUS, UART_DIV = 0x00, 0x04, 0x08
 I2C_CMD, I2C_STATUS, I2C_DATA, I2C_DIV = 0x10, 0x14, 0x18, 0x1C
 SPI_DIV_OFF, SYS_ID_OFF = 0x20, 0x24
 
+# I2C command codes (I2C_CMD[10:8]) and status bits (mirrors test_i2c_master.py).
+I2C_START, I2C_WRITE, I2C_READ_ACK, I2C_READ_NACK, I2C_STOP = 0, 1, 2, 3, 4
+I2C_ST_BUSY, I2C_ST_NACK = 0, 1              # I2C_STATUS bit positions
+
 # Data addresses used for signatures live above the largest program so that in
 # RAM_ONLY (where addr[31:30] is dropped and code+data share one SPI chip) they
 # never alias code. 0x400 bytes = up to 256 instructions of headroom.
@@ -255,15 +259,159 @@ async def slave_loop(port, slave):
 
 
 # ===========================================================================
+# I2CSlave: open-drain I2C slave model (adapted from test_i2c_master.py).
+#
+# In soc_top_tb.v the two lines are a wired-AND: scl_i = ~(scl_oe | slave_scl_low),
+# sda_i = ~(sda_oe | slave_sda_low). The slave reads the *_i lines and pulls via
+# the per-DUT slave_*_low regs (bundled by I2cPort, like SpiPort). Attach one to
+# the DUT under test and drive the master through MMIO from the program.
+# ===========================================================================
+class I2cPort:
+    """Bundles one soc_top DUT's I2C pins by prefix (e.g. 'a_')."""
+    def __init__(self, dut, prefix):
+        self.clk = dut.clk
+        self.scl_i = getattr(dut, prefix + "scl_i")
+        self.sda_i = getattr(dut, prefix + "sda_i")
+        self.slave_scl_low = getattr(dut, prefix + "slave_scl_low")
+        self.slave_sda_low = getattr(dut, prefix + "slave_sda_low")
+
+
+class I2CSlave:
+    """Open-drain I2C slave. Drives port.slave_scl_low / port.slave_sda_low.
+
+    ack:      ACK (True) or NACK (False) bytes it receives.
+    tx_queue: bytes to return on reads (consumed in order).
+    Observations: saw_start/saw_stop, rx_bytes (every received byte, addr+data),
+    addr_bytes (first byte after each start), tx_bytes, master_acks (0=ACK,1=NACK).
+    """
+
+    def __init__(self, port, ack=True, tx_queue=None):
+        self.port = port
+        self.ack = ack
+        self.tx_queue = list(tx_queue or [])
+        self.saw_start = 0
+        self.saw_stop = 0
+        self.rx_bytes = []
+        self.addr_bytes = []
+        self.tx_bytes = []
+        self.master_acks = []
+
+    def _reset(self):
+        self.mode = 'IDLE'          # IDLE / RX (slave receives) / TX (slave sends)
+        self.n = 0                  # bits clocked in the current byte (0..8)
+        self.shift = 0
+        self.first_byte = False
+        self.byte_done = False
+        self.rw = 0
+        self.tx_shift = 0
+        self.port.slave_sda_low.value = 0
+        self.port.slave_scl_low.value = 0
+
+    def _load_tx(self):
+        b = self.tx_queue.pop(0) if self.tx_queue else 0xFF
+        self.tx_shift = b & 0xFF
+        self.tx_bytes.append(self.tx_shift)
+
+    def _drive_bit(self):
+        """Set SDA for the upcoming SCL-high period, given mode and bit index."""
+        if self.mode == 'RX':
+            if self.n < 8:
+                self.port.slave_sda_low.value = 0           # release; master drives data
+            else:                                           # ack clock
+                self.port.slave_sda_low.value = 1 if self.ack else 0
+        elif self.mode == 'TX':
+            if self.n < 8:
+                bit = (self.tx_shift >> (7 - self.n)) & 1
+                self.port.slave_sda_low.value = 0 if bit else 1  # drive low for a 0
+            else:                                           # ack clock: master drives
+                self.port.slave_sda_low.value = 0
+
+    def _on_rising(self, sda):
+        """A bit is clocked (SCL just went high)."""
+        if self.n < 8:
+            if self.mode == 'RX':
+                self.shift = ((self.shift << 1) | sda) & 0xFF
+            self.n += 1
+            if self.n == 8 and self.mode == 'RX':
+                self.rx_bytes.append(self.shift)
+                if self.first_byte:
+                    self.addr_bytes.append(self.shift)
+                    self.rw = self.shift & 1
+        elif self.n == 8:                                   # ack clock
+            if self.mode == 'TX':
+                self.master_acks.append(sda)                # 0 = ACK, 1 = NACK
+            self.byte_done = True
+
+    def _on_falling(self):
+        """SCL just went low: finish a byte if due, then set up the next bit."""
+        if self.byte_done:
+            self.byte_done = False
+            self.first_byte = False
+            self.n = 0
+            self.shift = 0
+            if self.mode == 'RX' and self.rw == 1:
+                self.mode = 'TX'                            # address said read
+                self._load_tx()
+            elif self.mode == 'TX':
+                if self.master_acks and self.master_acks[-1] == 0:
+                    self._load_tx()                         # master ACKed: more bytes
+                else:
+                    self.mode = 'IDLE'                      # NACK: end of read
+                    self.port.slave_sda_low.value = 0
+                    return
+        self._drive_bit()
+
+    async def run(self):
+        self._reset()
+        prev_scl = int(self.port.scl_i.value)
+        prev_sda = int(self.port.sda_i.value)
+        while True:
+            await First(Edge(self.port.scl_i), Edge(self.port.sda_i))
+            scl = int(self.port.scl_i.value)
+            sda = int(self.port.sda_i.value)
+            scl_rose = prev_scl == 0 and scl == 1
+            scl_fell = prev_scl == 1 and scl == 0
+            sda_fell = prev_sda == 1 and sda == 0
+            sda_rose = prev_sda == 0 and sda == 1
+
+            # START / STOP: an SDA transition while SCL is high.
+            if scl == 1 and (sda_fell or sda_rose):
+                if sda_fell:
+                    self.saw_start += 1
+                    self.mode = 'RX'
+                    self.n = 0
+                    self.shift = 0
+                    self.first_byte = True
+                    self.byte_done = False
+                    self.port.slave_sda_low.value = 0
+                else:
+                    self.saw_stop += 1
+                    self._reset()
+                prev_scl, prev_sda = scl, sda
+                continue
+
+            if self.mode != 'IDLE':
+                if scl_rose:
+                    self._on_rising(sda)
+                if scl_fell:
+                    self._on_falling()
+            prev_scl, prev_sda = scl, sda
+
+
+# ===========================================================================
 # DUT descriptors — one per soc_top instance in test_modules/soc_top_tb.v.
 # ===========================================================================
 class Dut:
-    def __init__(self, prefix, mem_config, subword, cached=False, name=""):
+    def __init__(self, prefix, mem_config, subword, cached=False, name="",
+                 core_arch="MULTICYCLE", prefetch_depth=2, lsq_depth=2):
         self.p = prefix
         self.mem_config = mem_config
         self.subword = subword
         self.cached = cached
         self.name = name or prefix.rstrip("_")
+        self.core_arch = core_arch
+        self.prefetch_depth = prefetch_depth
+        self.lsq_depth = lsq_depth
 
 
 DUTS = {
@@ -271,15 +419,22 @@ DUTS = {
     "r": Dut("r_", "RAM_ONLY", subword=True, name="ram_only"),
     "c": Dut("c_", "FLASH_RAM", subword=True, cached=True, name="cached"),
     "s": Dut("s_", "FLASH_RAM", subword=False, name="subword_off"),
+    # arch §3 speed-build preset: pipelined core + deep FIFOs + both caches.
+    "p": Dut("p_", "FLASH_RAM", subword=True, cached=True, name="speed",
+             core_arch="PIPELINED", prefetch_depth=8, lsq_depth=8),
 }
 
 
 # ===========================================================================
 # Expected SYS_ID fingerprint (arch §6) for a DUT descriptor.
 # ===========================================================================
+def _depth_enc(depth):
+    return {0: 0, 2: 1, 4: 2, 8: 3}[depth]         # PREFETCH_DEPTH / LSQ_DEPTH enc
+
+
 def expected_sys_id(dut, version=1):
     fp = 0
-    fp |= 0 << 0                                   # CORE_ARCH_PIPE (MULTICYCLE)
+    fp |= (1 if dut.core_arch == "PIPELINED" else 0) << 0  # CORE_ARCH_PIPE
     fp |= (1 if dut.subword else 0) << 1           # ENABLE_SUBWORD
     fp |= (1 if dut.mem_config == "FLASH_RAM" else 0) << 2  # MEM_CONFIG
     fp |= 1 << 3                                    # LSQ_FORWARD (default 1)
@@ -287,8 +442,8 @@ def expected_sys_id(dut, version=1):
         fp |= 1 << 4                                # DCACHE_WRITEALLOC
         fp |= 1 << 5                                # CACHE_2WAY
         fp |= 1 << 6                                # CACHE_BLOCK8
-    fp |= 1 << 7                                    # PREFETCH_DEPTH_ENC=1 (=2)
-    fp |= 1 << 9                                    # LSQ_DEPTH_ENC=1 (=2)
+    fp |= _depth_enc(dut.prefetch_depth) << 7       # PREFETCH_DEPTH_ENC
+    fp |= _depth_enc(dut.lsq_depth) << 9            # LSQ_DEPTH_ENC
     if dut.cached:
         fp |= 4 << 11                               # ICACHE_SIZE_ENC=4 (256)
         fp |= 4 << 14                               # DCACHE_SIZE_ENC=4 (256)
@@ -312,8 +467,10 @@ async def idle_and_reset(dut):
     await start_clock(dut)
     for d in DUTS.values():
         getattr(dut, d.p + "miso").value = 0
-        getattr(dut, d.p + "scl_i").value = 1
-        getattr(dut, d.p + "sda_i").value = 1
+        # I2C lines idle high: release both open-drain pulls (scl_i/sda_i are the
+        # wired-AND of master oe and these, computed in the tb).
+        getattr(dut, d.p + "slave_scl_low").value = 0
+        getattr(dut, d.p + "slave_sda_low").value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 5)
 

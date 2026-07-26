@@ -5,10 +5,11 @@
    decode). A representative config cross-section is instantiated so one build
    covers the architecturally-visible axes (docs/verification/soc_top.md §8):
 
-     a_ : area preset      FLASH_RAM, subword,     pf2/lsq2, caches off
-     r_ : RAM_ONLY         RAM_ONLY,  subword,     pf2/lsq2, caches off
-     c_ : cached build     FLASH_RAM, subword,     pf2/lsq2, 256B/2-way/8B, WRITEALLOCATE
-     s_ : subword disabled FLASH_RAM, no subword,  pf2/lsq2, caches off
+     a_ : area preset      FLASH_RAM, subword,     MULTICYCLE, pf2/lsq2, caches off
+     r_ : RAM_ONLY         RAM_ONLY,  subword,     MULTICYCLE, pf2/lsq2, caches off
+     c_ : cached build     FLASH_RAM, subword,     MULTICYCLE, pf2/lsq2, 256B/2-way/8B, WRITEALLOCATE
+     s_ : subword disabled FLASH_RAM, no subword,  MULTICYCLE, pf2/lsq2, caches off
+     p_ : speed build      FLASH_RAM, subword,     PIPELINED,  pf8/lsq8, 256B/2-way/8B, WRITEALLOCATE (arch §3 speed preset)
 
    All four share clk/rst_n. Each has its own SPI pins (a Python SpiMemSlave in
    test_soc_top.py holds that DUT's program + data), its own UART TX looped back
@@ -26,6 +27,11 @@ module soc_top_tb ();
   reg rst_n;
 
   // ---- Per-DUT nets (declared via a helper macro to cut boilerplate) --------
+  // The two I2C lines are open-drain: the master pulls low via *_oe, the Python
+  // I2CSlave pulls low via slave_*_low, and a released line reads high — so
+  // scl_i/sda_i are the wired-AND (matches i2c_master_tb.v). Driving scl_i/sda_i
+  // directly would hide the master's own drive from itself; the wired-AND is
+  // required for I2C to function at the SoC level.
   `define SOC_NETS(P)                        \
     wire        P``sck;                       \
     wire        P``mosi;                      \
@@ -33,10 +39,12 @@ module soc_top_tb ();
     wire        P``cs0_n;                     \
     wire        P``cs1_n;                     \
     wire        P``uart_tx;                   \
-    reg         P``scl_i;                     \
-    reg         P``sda_i;                     \
     wire        P``scl_oe;                    \
     wire        P``sda_oe;                    \
+    reg         P``slave_scl_low;             \
+    reg         P``slave_sda_low;             \
+    wire        P``scl_i = ~(P``scl_oe | P``slave_scl_low); \
+    wire        P``sda_i = ~(P``sda_oe | P``slave_sda_low); \
     wire        P``halted;                    \
     wire        P``dbg_fetch_stall;           \
     wire        P``dbg_mem_stall;             \
@@ -49,6 +57,7 @@ module soc_top_tb ();
   `SOC_NETS(r_)
   `SOC_NETS(c_)
   `SOC_NETS(s_)
+  `SOC_NETS(p_)
 
   // uart_rx is tied to uart_tx per DUT (loopback); .uart_rx(<P>uart_tx) below.
 
@@ -123,6 +132,32 @@ module soc_top_tb ();
       .dbg_fetch_stall (s_dbg_fetch_stall), .dbg_mem_stall (s_dbg_mem_stall),
       .dbg_lsq_busy (s_dbg_lsq_busy), .dbg_retire (s_dbg_retire),
       .dbg_rx_valid (s_dbg_rx_valid), .dbg_spi_active (s_dbg_spi_active)
+  );
+
+  // ---- p_ : speed build (PIPELINED core, SPEED, pf8/lsq8, 256B/2-way/8B) -----
+  //      The arch §3 tape-out "speed build" preset — exercises the pipelined
+  //      core integrated with deep prefetch/LSQ FIFOs and both caches.
+  soc_top #(
+      .CORE_ARCH           ("PIPELINED"),
+      .OPT_GOAL            ("SPEED"),
+      .MEM_CONFIG          ("FLASH_RAM"),
+      .ENABLE_SUBWORD      (1),
+      .PREFETCH_DEPTH      (8),
+      .LSQ_DEPTH           (8),
+      .ICACHE_SIZE         (256),
+      .DCACHE_SIZE         (256),
+      .CACHE_WAYS          (2),
+      .CACHE_BLOCK         (8),
+      .DCACHE_WRITE_POLICY ("WRITEALLOCATE")
+  ) dut_p (
+      .clk (clk), .rst_n (rst_n),
+      .sck (p_sck), .mosi (p_mosi), .miso (p_miso), .cs0_n (p_cs0_n), .cs1_n (p_cs1_n),
+      .uart_tx (p_uart_tx), .uart_rx (p_uart_tx),
+      .scl_i (p_scl_i), .sda_i (p_sda_i), .scl_oe (p_scl_oe), .sda_oe (p_sda_oe),
+      .halted (p_halted),
+      .dbg_fetch_stall (p_dbg_fetch_stall), .dbg_mem_stall (p_dbg_mem_stall),
+      .dbg_lsq_busy (p_dbg_lsq_busy), .dbg_retire (p_dbg_retire),
+      .dbg_rx_valid (p_dbg_rx_valid), .dbg_spi_active (p_dbg_spi_active)
   );
 
 endmodule
